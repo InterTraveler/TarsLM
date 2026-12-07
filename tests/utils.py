@@ -4,6 +4,33 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from model.config import TarsLMConfig
+
+
+# ===========================================================================
+#  测试用模型配置
+# ===========================================================================
+def make_config(**overrides) -> TarsLMConfig:
+    """构造测试用的 TarsLMConfig，参数可覆盖。
+
+    默认值是一套小到能在 CPU 上秒级跑完的配置，各测试只写自己关心的差异。
+    """
+    params = {
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "num_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "intermediate_size": 256,
+        "max_seq_len": 16,
+        "tie_word_embeddings": False,
+        "pad_token_id": 0,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+    }
+    params.update(overrides)
+    return TarsLMConfig(**params)
+
 
 # ===========================================================================
 #  _rotate_half 参考实现
@@ -64,7 +91,7 @@ def _make_causal_mask(seq_len, device, dtype):
 # ===========================================================================
 #  Multi-Head Attention 参考实现（不依赖 SDPA，手写 softmax）
 # ===========================================================================
-def ref_multi_head_attention(q, k, v, attention_mask=None, is_causal=True, dropout_p=0.0):
+def ref_multi_head_attention(q, k, v, attention_mask=None, is_causal=True):
     """参考实现：手写 scaled dot-product attention，不使用 SDPA 融合算子。
     用于验证自研 SDPA 调用的正确性。
 
@@ -100,9 +127,6 @@ def ref_multi_head_attention(q, k, v, attention_mask=None, is_causal=True, dropo
     # 对注意力权重做 softmax 归一化
     attn_weights = F.softmax(attn_weights, dim=-1)
 
-    if dropout_p > 0.0:
-        attn_weights = F.dropout(attn_weights, p=dropout_p)
-
     # 加权求和
     attn_output = torch.matmul(attn_weights, v)
     return attn_output
@@ -134,11 +158,10 @@ class RefDecoderLayer(nn.Module):
         self.self_attn = TarsLMAttention(config)
         self.post_attention_layernorm = TarsLMRMSNorm(config.hidden_size, config.norm_eps)
         self.mlp = TarsLMFeedForward(config)
-        self.dropout = nn.Dropout(config.hidden_dropout)
-        self._gradient_checkpointing = False
+        self.gradient_checkpointing = False
 
     def _run(self, fn, *args, **kwargs):
-        if self._gradient_checkpointing and self.training:
+        if self.gradient_checkpointing and self.training:
             return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False, **kwargs)
         return fn(*args, **kwargs)
 
@@ -152,12 +175,12 @@ class RefDecoderLayer(nn.Module):
             past_key_value=past_key_value,
             use_cache=use_cache,
         )
-        hidden_states = residual + self.dropout(attn_out)
+        hidden_states = residual + attn_out
 
         # 子层 2：前馈网络
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + self.dropout(self._run(self.mlp, hidden_states))
+        hidden_states = residual + self._run(self.mlp, hidden_states)
 
         return hidden_states, kv_cache
 

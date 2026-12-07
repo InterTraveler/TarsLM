@@ -12,7 +12,6 @@ import torch
 import yaml
 from transformers import (
     AutoTokenizer,
-    DataCollatorForLanguageModeling,
     PreTrainedTokenizerBase,
     Trainer,
     TrainingArguments,
@@ -21,12 +20,14 @@ from transformers import (
 
 from common.checkpoint import find_latest_checkpoint
 from common.training_utils import (
+    accelerator_available,
+    activation_checkpointing_arg,
     apply_finetune_overrides,
     resolve_config_paths,
-    resolve_deepspeed_config_path,
+    resolve_training_steps,
     validate_training_config,
 )
-from data.data_loader import load_train_eval_data
+from data.data_loader import SFTCollator, load_train_eval_data
 from model.model import TarsLMModel
 from train_tokenizer import CHAT_CONTROL_TOKENS
 
@@ -39,7 +40,8 @@ CHAT_SPECIAL_TOKENS = list(CHAT_CONTROL_TOKENS)
 # Jinja2 对话模板字符串（HF 标准：tokenizer.apply_chat_template() 使用）
 # 模板在保存到 tokenizer_config.json 后，可由 apply_chat_template(messages, tokenize=False) 调用
 # 输入 messages 格式: [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...]
-# 输出格式: <|user|>...<|assistant|>...<|end|>\n<|user|>...<|assistant|>
+# 输出格式: <|user|>...<|assistant|>...<|end|>
+#            <|user|>...<|assistant|>...<|end|>
 # 当 add_generation_prompt=True 时，末尾追加 <|assistant|> 等待模型续写
 CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -56,9 +58,9 @@ def parse_args():
     p.add_argument("--config", type=str, default="config/default.yaml",
                    help="配置文件路径")
     p.add_argument("--max_steps", type=int, default=None,
-                   help="覆盖配置文件中的最大训练步数")
+                   help="覆盖微调总步数")
     p.add_argument("--resume", type=str, default=None,
-                   help="恢复微调：latest/true=自动找最新 checkpoint，或指定路径")
+                   help="恢复微调：latest/true=自动找最新微调 checkpoint，或指定路径")
     p.add_argument("--seed", type=int, default=42, help="随机种子")
     return p.parse_args()
 
@@ -85,10 +87,14 @@ def _validate_chat_control_tokens(tokenizer: PreTrainedTokenizerBase) -> None:
     会复用预训练 embedding，而另两个控制 token 却是随机初始化。这里显式检查，
     防止产生不可复现的 embedding 初始化。
     """
-    added_vocab = tokenizer.get_added_vocab()
+    added_vocab = tokenizer.added_tokens_encoder
+    if not isinstance(added_vocab, dict):
+        raise TypeError("分词器取不到 added vocab，无法确认控制 token 的预留区间")
     normal_vocab_size = len(tokenizer) - len(added_vocab)
     for token in CHAT_SPECIAL_TOKENS:
         token_id = tokenizer.convert_tokens_to_ids(token)
+        if not isinstance(token_id, int):
+            raise TypeError(f"聊天控制 token {token} 解析不到整数 ID")
         if token_id == tokenizer.unk_token_id or token_id < normal_vocab_size:
             raise ValueError(
                 f"聊天控制 token {token} 未落在预留 ID 区间 "
@@ -119,10 +125,12 @@ def main():
     # 先合并 pretrain 默认值，再叠加 finetune 覆盖值，最后应用命令行覆盖
     cfg = apply_finetune_overrides(cfg)
     cfg = resolve_config_paths(cfg, project_root)
-    validate_training_config(cfg)
-    set_seed(args.seed)
     if args.max_steps is not None:
         cfg["training"]["max_steps"] = args.max_steps
+    # 把 token 预算 / warmup 比例换算成具体步数
+    cfg = resolve_training_steps(cfg)
+    validate_training_config(cfg)
+    set_seed(args.seed)
 
     fc = cfg.get("finetune", {})
 
@@ -175,25 +183,30 @@ def main():
         model.resize_token_embeddings(len(tokenizer))
         print(f"[chat] 词表大小: {model_vocab_size} -> {len(tokenizer)}")
 
+    # 微调阶段的 z-loss 权重以 finetune 配置为准
+    model.config.z_loss_weight = cfg["training"].get("z_loss", 0.0)
+
     total_params, size_str = model.count_parameters()
     print(f"[chat] 模型参数量: {total_params:,} ({size_str})")
 
     # ============================================================
     #  加载对话数据
-    #  加载 finetune 配置指定的对话语料目录
     # ============================================================
     print("[chat] 加载对话数据...")
     train_dataset, eval_dataset = load_train_eval_data(
         cfg,
         tokenizer,
         seed=args.seed,
+        mode="chat",
     )
 
     # ============================================================
     #  配置 HF Trainer 训练参数
     # ============================================================
-    collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
-    tc, hc, pc = cfg["training"], cfg["hardware"], cfg["paths"]
+    # 对话微调按单条样本对齐聊天模板。labels 由数据侧算好，只在助手回复处
+    # 有效，collator 只负责补齐和生成 attention_mask。
+    collator = SFTCollator(tokenizer, cfg["model"]["max_seq_len"])
+    tc, pc = cfg["training"], cfg["paths"]
 
     fp16 = tc["use_mixed_precision"] and tc["precision"] == "fp16"
     bf16 = tc["use_mixed_precision"] and tc["precision"] == "bf16"
@@ -214,26 +227,34 @@ def main():
         max_grad_norm=tc["max_grad_norm"],
         fp16=fp16,
         bf16=bf16,
-        gradient_checkpointing=hc.get("enable_gradient_checkpointing", False),
+        # 梯度检查点（省显存）：transformers v5 起参数更名，按版本自动选择
+        **activation_checkpointing_arg(tc.get("enable_gradient_checkpointing", False)),
         logging_steps=tc["log_interval"],
         save_steps=tc["save_interval"],
         eval_steps=tc["eval_interval"],
         eval_strategy=es,
         save_total_limit=tc["keep_checkpoint_max"],
         report_to="tensorboard",
-        deepspeed=resolve_deepspeed_config_path(cfg, project_root),
         dataloader_num_workers=cfg["dataset"].get("num_workers", 0),
-        dataloader_pin_memory=True,
-        remove_unused_columns=True,
+        # 锁页内存：加速 H2D 传输；无加速器时 pin_memory 不生效，按环境开关
+        dataloader_pin_memory=accelerator_available(),
+        # 关闭列裁剪：本项目的语料走 datasets 的流式接口（from_generator），
+        # 未显式声明 features 时 dataset.column_names 为 None，Trainer 在
+        # remove_unused_columns=True 下遍历它会抛 TypeError。
+        # 数据集本身只有 input_ids 一列，collator 产出的 input_ids /
+        # attention_mask / labels 也都是模型 forward 的合法参数，无需裁剪。
+        remove_unused_columns=False,
         load_best_model_at_end=False,
     )
 
     # ============================================================
     #  构建 Trainer 并启动微调训练
     # ============================================================
+    # Trainer 支持 datasets 的流式数据集，但类型存根只声明了 torch 的 IterableDataset
     trainer = Trainer(
         model=model, args=ta,
-        train_dataset=train_dataset, eval_dataset=eval_dataset,
+        train_dataset=train_dataset,  # pyright: ignore[reportArgumentType]
+        eval_dataset=eval_dataset,  # pyright: ignore[reportArgumentType]
         data_collator=collator,
     )
 

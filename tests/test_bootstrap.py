@@ -27,7 +27,7 @@ def test_run_tokenizer_uses_pretrain_and_finetune_data(monkeypatch):
         captured.update(kwargs)
 
     monkeypatch.setattr(bootstrap, "train_tokenizer", fake_train_tokenizer)
-    args = Namespace(model_type="unigram", no_progress=True)
+    args = Namespace(no_progress=True)
     cfg = {
         "model": {"vocab_size": 8000},
         "pretrain": {

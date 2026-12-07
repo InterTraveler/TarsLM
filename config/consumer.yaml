@@ -1,9 +1,8 @@
-# TarsLM 消费级单卡预训练配置（8GB 显存，约 20~50 小时）
+# TarsLM 消费级单卡预训练配置（8GB ~ 24GB 单卡）
 # 路径: config/consumer.yaml
-# 适用场景: RTX 3060/4060 等 8GB 单卡，个人开发者日常训练
-# 模型规模: ~260M 参数，GQA 模式，fp16 + 梯度检查点
-# 预训练规模: 等效 batch 16 x seq 1024 x 60000 步 ≈ 9.8 亿 token
-# 启动命令: python main_pretrain.py --config config/consumer.yaml
+# 适用场景: RTX 3060/4060/4090 等单卡，个人开发者日常训练
+# 模型规模: ~150M 参数（Llama 3 缩小版），GQA 模式，bf16 + 梯度检查点
+# 架构口径: Pre-Norm RMSNorm + RoPE + SwiGLU + GQA + 无 bias + tied embedding
 #
 # * 数据路径说明:
 #   本配置使用外部指定的语料路径，默认为“/data/pretrain_corpus/”、“/data/chat_corpus/”占位。
@@ -11,43 +10,31 @@
 # ==================== 模型架构参数 ====================
 model:
   # 词表大小（需与分词器一致）
-  vocab_size: 16000
+  vocab_size: 32000
   # 隐藏层维度
-  hidden_size: 1024
+  hidden_size: 768
   # Transformer 层数
   num_layers: 16
-  # Q 头数（head_dim = 1024/16 = 64）
+  # Q 头数（head_dim = 768/16 = 64）
   num_attention_heads: 16
   # GQA: 4 个 Q 头共享 1 个 KV 头，省 4x KV Cache
   num_key_value_heads: 4
-  # 4x hidden_size（SwiGLU 标准比例）
-  intermediate_size: 4096
-  # 对话场景需要保留一定的上下文长度
-  max_seq_len: 1024
+  # 前馈网络中间层维度（3.5× hidden，Llama 3 口径）
+  intermediate_size: 2688
+  # 最大序列长度（同时是序列打包的块大小）
+  # * 24GB 卡可放宽到 4096，但 logits 显存开销随 vocab×seq 线性增长，需同步调小 batch_size
+  max_seq_len: 2048
   # RMSNorm 防除零常数
   norm_eps: 1.0e-6
-  # 注意力 dropout，0 可加速收敛
-  attention_dropout: 0.0
-  # 残差 dropout，保留少量正则化
-  hidden_dropout: 0.1
   # RoPE 旋转基频
-  rope_theta: 10000.0
-
-
-# ==================== MoE（混合专家）参数 ====================
-moe:
-  # 单卡训练关闭 MoE，减少显存和路由开销
-  enabled: false
-  # 专家总数，关闭 MoE 后不生效
-  num_experts: 2
-  # 每个 token 激活的专家数，关闭 MoE 后不生效
-  top_k: 1
-
-
-# ==================== 硬件适配 ====================
-hardware:
-  # 梯度检查点：8GB 显存下必须开启
-  enable_gradient_checkpointing: true
+  rope_theta: 500000.0
+  # 共享输入嵌入与输出层
+  tie_word_embeddings: true
+  #
+  # * 语料档位速查（只改 hidden_size / num_layers / intermediate_size 三个数即可换档）:
+  #   ~57M  → hidden 512,  layers 12, intermediate 1792  适合 10 亿 token
+  #   ~150M → hidden 768,  layers 16, intermediate 2688  适合 30 亿 token  ← 当前
+  #   ~305M → hidden 1024, layers 20, intermediate 3584  适合 50-100 亿 token
 
 
 # ==================== 预训练专属配置 ====================
@@ -55,15 +42,19 @@ pretrain:
   # ---------- 训练超参 ----------
   training:
     # 每 GPU 微观 batch
-    batch_size: 2
-    # 等效 batch = 2 x 8 = 16
-    gradient_accumulation_steps: 8
-    # 初始学习率
-    learning_rate: 3.0e-4
-    # 预热约占总步数 3%
-    warmup_steps: 1800
-    # 约 9.8 亿 token: 16 x 1024 x 60000
-    max_steps: 60000
+    # * 8GB 卡用 4；24GB 卡可提到 12（显存主要被 vocab×seq 的 logits 占用）
+    batch_size: 4
+    # 等效 batch = 4 x 32 x 2048 = 262144 token/step
+    gradient_accumulation_steps: 32
+    # 初始学习率（batch 越大学习率相应上调）
+    learning_rate: 6.0e-4
+    # 预热占总步数的比例（替代硬编码步数，换档时无需重算）
+    warmup_ratio: 0.02
+    # 总训练步数：由 target_tokens 自动推导（target_tokens / 262144）
+    max_steps: null
+    # token 预算：把 token 量作为一等公民，换模型/换语料时只改这一个数
+    # * 30 亿 token ≈ 11444 步 ≈ 20 token/param
+    target_tokens: 3.0e9
     # cosine 衰减到 0
     lr_scheduler: "cosine"
     # 梯度裁剪
@@ -76,19 +67,22 @@ pretrain:
     adam_beta2: 0.95
     # Adam 数值稳定项
     adam_epsilon: 1.0e-8
+    # z-loss 权重：约束 logits 的 logsumexp 幅度，提升训练稳定性
+    z_loss: 1.0e-4
     # 日志打印间隔
     log_interval: 50
     # checkpoint 保存间隔
-    save_interval: 5000
+    save_interval: 1000
     # 评估间隔
-    eval_interval: 5000
+    eval_interval: 1000
     # 最多保留 checkpoint 数
     keep_checkpoint_max: 3
     # 混合精度开关
     use_mixed_precision: true
-    # fp16：消费级 GPU 通用
-    precision: "fp16"
-
+    # bf16：Ampere 及以上显卡推荐，数值范围与 fp32 相同，比 fp16 稳
+    precision: "bf16"
+    # 8GB 显存下必须开启
+    enable_gradient_checkpointing: true
 
   # ---------- 数据集 ----------
   dataset:
@@ -98,9 +92,24 @@ pretrain:
     tokenizer_path: "/data/tokenizer/"
     # 语料格式，必填
     data_format: jsonl
-    # 数据加载子进程数
-    num_workers: 2
-
+    # 数据加载子进程数（打包只有 1 个分片，多 worker 会空转）
+    num_workers: 1
+    # 序列打包：多篇文档拼进同一个定长块，构造块对角注意力掩码
+    # 这是预训练最重要的效率优化 —— 消除 padding 浪费，有效 token 占比从 ~20% 提升到 100%
+    packing: true
+    # 文档级去重（布隆过滤器，web 语料重复率极高）
+    dedup: true
+    # 布隆位数：默认 2^28（约 800 万文档内误判率 <0.3%），大语料按 10 bit/文档 调大
+    # dedup_bits: 1073741824
+    # 字符长度过滤：滤掉过短的无信息片段与超长噪声文档
+    min_chars: 100
+    max_chars: 20000
+    # 语言过滤：要求中文占比达标，剔除误混的外语文档
+    language: "zh"
+    # 语言占比阈值
+    language_min_ratio: 0.2
+    # 文本归一化：NFC，避免组合字符造成 token 序列不一致
+    normalize: "nfc"
 
   # ---------- 路径 ----------
   paths:
@@ -117,19 +126,31 @@ finetune:
     gradient_accumulation_steps: 1
     # 低于预训练学习率，避免灾难性遗忘
     learning_rate: 1.5e-4
+    # 预热占微调总步数的比例
+    warmup_ratio: 0.03
     # 微调总步数
-    max_steps: 6000
+    max_steps: 2000
+    # 微调不用 token 预算
+    target_tokens: null
     # 微调少量正则化
     weight_decay: 0.01
+    # z-loss 权重
+    z_loss: 1.0e-4
     # 日志打印间隔
-    log_interval: 50
+    log_interval: 20
     # checkpoint 保存间隔
-    save_interval: 2000
+    save_interval: 500
     # 评估间隔
-    eval_interval: 1000
+    eval_interval: 250
   dataset:
     # * 对话语料路径（请修改为实际路径，以下为占位值）
     train_data_path: "/data/chat_corpus/"
+    # 对话模式只支持 json / jsonl；每条记录要有 messages 列表
+    data_format: jsonl
+    # 微调不做打包：按单条样本对齐对话模板
+    packing: false
+    # 文本归一化保持与预训练一致
+    normalize: "nfc"
   paths:
     # 微调产物输出目录
     checkpoint_dir: "./checkpoints_chat_consumer/"

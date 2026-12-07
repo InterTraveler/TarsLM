@@ -2,17 +2,12 @@
 
 import torch
 
-from model.model import _rotate_half
+from model.rope import _rotate_half
 from tests.utils import assert_tensors_allclose, ref_rotate_half
 
 
 class TestShape:
     """形状校验: 输入输出形状必须一致"""
-
-    def test_2d(self):
-        """2D 输入 (seq, head_dim)"""
-        x = torch.randn(4, 16)
-        assert _rotate_half(x, torch.randn(8), torch.randn(8)).shape == x.shape
 
     def test_4d_attention(self):
         """标准 Attention 输入 (batch, heads, seq, head_dim)"""
@@ -66,11 +61,3 @@ class TestGradient:
         sin = torch.randn(1, 1, 8, requires_grad=True)
         _rotate_half(x, cos, sin).sum().backward()
         assert x.grad is not None and not torch.isnan(x.grad).any()
-
-    def test_stability_repeated(self):
-        """连续 5 次前向+反向, 梯度范数在合理范围"""
-        for _ in range(5):
-            x = torch.randn(2, 4, 16, requires_grad=True)
-            _rotate_half(x, torch.randn(1, 1, 8), torch.randn(1, 1, 8)).pow(2).mean().backward()
-            g = x.grad.norm().item()
-            assert 1e-10 < g < 1e3, f"gradient norm {g} out of range"

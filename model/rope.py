@@ -39,23 +39,73 @@ class TarsLMRotaryEmbedding(nn.Module):
     预计算的 cos/sin 注册为 buffer:
     - persistent=False: 不保存到 state_dict（forward 时可重新计算，省磁盘）
     - requires_grad=False: buffer 默认不参与梯度更新
+
+    from_pretrained 之后 buffer 里的 cos/sin 不能直接用：transformers 加载模型时
+    会把每个非持久 buffer 换成 torch.empty_like，也就是未初始化内存。它只给官方
+    那套带 original_inv_freq 的 RoPE 模块重建频率表，本模块不满足那个约定，
+    频率表就成了随机垃圾，注意力分数随之爆炸，表现为 loss 或梯度 NaN、
+    梯度范数涨到 1e7 量级。
+
+    频率只由 (dim, base) 现算，不依赖任何已存在的张量；首次前向时校验缓存的表，
+    失效就重建一次。
     """
 
     def __init__(self, dim, max_seq_len=2048, base=10000.0):
         super().__init__()
 
-        # ---- 第 1 步: 计算每个特征维度对的旋转频率 theta_i ----
-        # torch.arange(0, dim, 2) -> [0, 2, 4, ..., dim-2]
-        # base^(-2i/dim): 频率沿维度指数衰减，低频（i 小）对应长距离依赖
-        freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        self.dim = dim
+        self.max_seq_len = max_seq_len
+        self.base = base
 
-        # ---- 第 2 步: 为每个位置计算角度 pos * theta_i ----
-        t = torch.arange(max_seq_len, dtype=torch.float32)  # 位置索引 [0, 1, 2, ...]
-        angles = torch.outer(t, freqs)                       # 外积: (max_seq_len, dim//2)
+        # ---- 预计算的 cos/sin 注册为 buffer（不参与梯度、不写入 checkpoint）----
+        self.register_buffer("cos", torch.empty(0), persistent=False)
+        self.register_buffer("sin", torch.empty(0), persistent=False)
 
-        # ---- 第 3 步: 取 cos/sin 并注册为 buffer ----
-        self.register_buffer("cos", torch.cos(angles), persistent=False)
-        self.register_buffer("sin", torch.sin(angles), persistent=False)
+        # 频率表是否已经校验过（首次前向时校验一次，失效则重建）
+        self._table_checked = False
+
+        # 直接建模型时立刻把频率表算好；from_pretrained 走的是 meta 设备
+        # 初始化流程，那阶段拿不到真实张量，交给首次前向补算（见 forward）。
+        angles = self._angles()
+        if not angles.is_meta:
+            self._fill_table(angles)
+
+    def _angles(self) -> torch.Tensor:
+        """按 (dim, base) 算出所有位置的旋转角度。
+
+        频率沿维度指数衰减，低频（i 小）对应长距离依赖。
+        """
+        inv_freq = 1.0 / (
+            self.base ** (torch.arange(0, self.dim, 2, dtype=torch.float32) / self.dim)
+        )
+        return torch.outer(torch.arange(self.max_seq_len, dtype=torch.float32), inv_freq)
+
+    def _fill_table(self, angles: torch.Tensor) -> None:
+        """用给定的角度填充 cos/sin 频率表。"""
+        self.cos = torch.cos(angles)
+        self.sin = torch.sin(angles)
+
+    def _table_is_valid(self) -> bool:
+        """校验缓存的频率表是否还能用。
+
+        判据：形状正确、取值全为有限数、落在 [-1, 1] 内、位置 0 满足
+        cos=1 / sin=0。最后一条用来挡住整块内存恰好全是 0 的情况 ——
+        形状和值域都过得去，内容却是垃圾。
+        """
+        if self.cos.shape != (self.max_seq_len, self.dim // 2):
+            return False
+        if self.sin.shape != self.cos.shape:
+            return False
+        if not bool(torch.isfinite(self.cos).all()) or not bool(torch.isfinite(self.sin).all()):
+            return False
+        if float(self.cos.abs().max()) > 1.0 + 1e-6:
+            return False
+        if float(self.sin.abs().max()) > 1.0 + 1e-6:
+            return False
+        return (
+            abs(float(self.cos[0, 0]) - 1.0) < 1e-6
+            and abs(float(self.sin[0, 0])) < 1e-6
+        )
 
     def forward(self, xq, xk, position_ids=None):
         """对 query 和 key 施加旋转位置编码。
@@ -70,6 +120,14 @@ class TarsLMRotaryEmbedding(nn.Module):
         返回:
             (旋转后的 query, 旋转后的 key)
         """
+        # 首次前向校验频率表；被 from_pretrained 污染过就按 (dim, base) 重建。
+        if not self._table_checked:
+            self._table_checked = True
+            if not self._table_is_valid():
+                self._fill_table(self._angles().to(xq.device))
+        elif self.cos.device != xq.device:
+            self._fill_table(self._angles().to(xq.device))
+
         batch_size, _, seq_len, _ = xq.shape
         if position_ids is None:
             position_ids = torch.arange(seq_len, device=xq.device, dtype=torch.long)

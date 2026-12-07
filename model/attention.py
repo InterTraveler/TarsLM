@@ -29,17 +29,16 @@ class TarsLMAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads  # KV 头数（GQA 核心参数）
         self.num_key_value_groups = self.num_heads // self.num_kv_heads  # 每组 Q 头数
         self.head_dim = config.hidden_size // config.num_attention_heads  # 每头维度
-        self.attention_dropout = config.attention_dropout  # 注意力 dropout 率
 
         # ---- 线性投影层（全部无 bias: LLM 中 bias 不提升效果, 浪费参数/显存） ----
         # Q 投影: "我要查什么？" —— 始终 num_heads 个头
-        self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=config.use_bias)
+        self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=False)
         # K 投影: "我有什么标签？" —— GQA 用 num_kv_heads 个头（少于 Q）
-        self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.use_bias)
+        self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         # V 投影: "我实际包含什么信息？" —— 同 K
-        self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.use_bias)
+        self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
         # O 投影: "把多头的结果合并回 hidden_size"
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=config.use_bias)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
 
         # ---- 旋转位置编码器 ----
         self.rotary_emb = TarsLMRotaryEmbedding(self.head_dim, config.max_seq_len, config.rope_theta)
@@ -135,22 +134,24 @@ class TarsLMAttention(nn.Module):
                             dtype=attention_mask.dtype,
                         )
                         attention_mask = torch.cat([prefix, attention_mask], dim=-1)
-                # 2D → 4D: 在中间插入两个大小为 1 的维度以适配 SDPA 接口
-                attention_mask = attention_mask[:, None, None, :].to(dtype=q.dtype)
-                # 将 0/1 mask 转为 SDPA additive mask: 0(屏蔽) → -inf, 1(关注) → 0.0
-                attention_mask = (1.0 - attention_mask) * torch.finfo(q.dtype).min
-            elif attention_mask.dtype not in (torch.bool, torch.float16, torch.float32, torch.bfloat16):
-                attention_mask = attention_mask.to(q.dtype)
-
-            if is_2d_mask:
+                # 2D padding 掩码 → 4D 布尔语义（True = 允许关注）
+                pad_allowed = attention_mask[:, None, None, :] != 0
                 query_len, key_len = q.shape[-2], k.shape[-2]
                 past_len = key_len - query_len
                 query_idx = torch.arange(query_len, device=q.device)[:, None]
                 key_idx = torch.arange(key_len, device=q.device)[None, :]
-                causal_mask = key_idx > (query_idx + past_len)
-                causal_mask = causal_mask[None, None, :, :].to(q.dtype)
-                causal_mask = causal_mask * torch.finfo(q.dtype).min
-                attention_mask = attention_mask + causal_mask
+                causal_allowed = key_idx <= (query_idx + past_len)      # (query_len, key_len)
+                # 在布尔域里把「padding 屏蔽」与「因果屏蔽」合成后再交给 SDPA。
+                #
+                # 这里绝不能把两个加性掩码相加：finfo.min + finfo.min = -3.4e38 + -3.4e38
+                # 会溢出成 -inf，在部分 SDPA 后端上污染反向传播，产生 NaN 梯度
+                # （表现为：第一次前向正常，第一次更新后权重全变 NaN）。
+                # 布尔掩码与序列打包路径保持一致，SDPA 原生支持。
+                attention_mask = pad_allowed & causal_allowed[None, None]  # (B, 1, S, S)
+            elif attention_mask.dtype != torch.bool:
+                # 4D 掩码（序列打包训练用）：float 掩码统一转成 query 的 dtype，
+                # 避免 SDPA 精度不匹配；bool 掩码（True = 允许关注）保持原样。
+                attention_mask = attention_mask.to(q.dtype)
 
         # ---- 步骤 6: 执行注意力计算 ----
         # PyTorch SDPA 会在受支持的 GPU 上自动选择 FlashAttention 后端，
@@ -160,7 +161,6 @@ class TarsLMAttention(nn.Module):
             k,
             v,
             attn_mask=attention_mask,
-            dropout_p=self.attention_dropout if self.training else 0.0,
             is_causal=needs_causal_mask,
         )
         # SDPA 返回 (batch, heads, seq, head_dim)，需要转置回 (batch, seq, heads, dim)

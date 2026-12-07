@@ -2,21 +2,26 @@
 """TarsLM Hugging Face fast tokenizer 训练脚本。
 
 本脚本负责把预训练语料统一收集为「一行一句」的纯文本，再用 Hugging Face
-``tokenizers`` 库训练 BPE / unigram 分词器，最后包装成
+``tokenizers`` 库训练 byte-level BPE 分词器，最后包装成
 ``PreTrainedTokenizerFast`` 并保存到指定目录。保存结果可通过
 ``AutoTokenizer.from_pretrained("./data/tokenizer/")`` 直接加载，
 供预训练、对话微调和推理统一使用。
 
-快速上手（使用 JSON 语料训练 1000 词表并输出到 ./data/tokenizer/）：
+分词算法固定为 byte-level BPE（GPT-2 / Llama / Qwen 同款）：以 256 个字节
+为基础，训练过程中不断合并高频相邻字节对。好处是 **没有任何未登录字符**，
+生僻字、emoji、代码符号都能无损还原；而 unigram + Metaspace 方案在缺少
+byte fallback 时会把未登录字符直接变成 <unk>，预训练阶段信息不可恢复地丢失。
 
-    python train_tokenizer.py --data_format json --vocab_size 1000 --corpus ./data/train_data/ --output ./data/tokenizer/
+快速上手：
+
+    python train_tokenizer.py --data_format json --vocab_size 32000 \
+        --corpus ./data/train_data/ --output ./data/tokenizer/
 
 常用参数：
     --data_format  语料格式，必填，可选 txt / json / jsonl / parquet
     --corpus       语料目录或单文件路径，目录会递归加载指定格式文件
     --vocab_size   目标词表大小
     --output       分词器输出目录
-    --model_type   分词算法：unigram（默认）/ bpe
 """
 
 import argparse
@@ -29,9 +34,11 @@ from collections.abc import Iterable, Sequence
 
 import pyarrow.parquet as pq
 from tokenizers import (
+    Regex,
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -47,8 +54,8 @@ from common.data_io import (
 from data.data_loader import is_eval_file
 
 if os.name == "nt":
-    ctypes.windll.kernel32.SetConsoleOutputCP(65001)  # pyright: ignore[reportAttributeAccessIssue]
-sys.stdout.reconfigure(encoding="utf-8")
+    ctypes.windll.kernel32.SetConsoleOutputCP(65001)  # pyright: ignore[reportAttributeUnknownMemberType]
+sys.stdout.reconfigure(encoding="utf-8")  # pyright: ignore[reportAttributeAccessIssue]
 
 # 训练时统一预留基础特殊 token 与聊天控制 token。
 # 聊天控制 token 不能作为普通子词学习，否则微调阶段会出现部分 embedding
@@ -69,6 +76,23 @@ CHAT_CONTROL_TOKENS: tuple[str, ...] = (
     "<|end|>",
 )
 
+# 预切分规则（对齐 Qwen / Llama 3 的做法）：
+#   - 缩写形式（'s / 't / 're ...）单独成词
+#   - 可选前置空格 + 连续字母串（中文按连续汉字成词，交给 BPE 学习词内合并）
+#   - 数字逐个切分（避免 "2024年" 这类切分不一致）
+#   - 标点串（可带前置空格）
+#   - 换行与空白
+# 该规则保证 BPE 的合并边界不会跨过语义单元，对中文尤其重要。
+PRETOKENIZE_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
 
 def _in_pycharm() -> bool:
     """检测当前是否运行在 PyCharm 中。
@@ -80,7 +104,7 @@ def _in_pycharm() -> bool:
 
 
 def _resolve_data_format(data_format: str) -> tuple[str, ...]:
-    """校验 --data_format，并返回该格式对应的文件扩展名集合。"""
+    """校验 --data_format，并返回对应的文件扩展名集合。"""
     if data_format not in DATA_FORMAT_EXTENSIONS:
         supported = ", ".join(DATA_FORMAT_EXTENSIONS)
         raise ValueError(f"不支持的数据格式: {data_format}，可选: {supported}")
@@ -107,7 +131,7 @@ def _iter_parquet_texts(
 ) -> Iterable[str]:
     """按批读取 parquet 的文本列，产出去除首尾空白后的非空文本行。
 
-    parquet 是列式二进制格式，不能按文本行读取，因此用 pyarrow 的
+    parquet 是列式二进制格式，不能按文本行读取，因此用 pyarrow
     ``iter_batches()`` 分批流式读取，控制内存占用。
     """
     with pq.ParquetFile(path) as parquet_file:
@@ -124,6 +148,27 @@ def _iter_parquet_texts(
                 text = str(value).strip()
                 if text:
                     yield text
+
+
+def _record_to_text(record: dict) -> str:
+    """从一条 JSON 记录里取出用于训练分词器的纯文本。
+
+    预训练语料用 "text" 字段，对话语料用 "messages" 列表 —— 后者把各条发言
+    按行拼起来，角色标记由模板负责，这里只要学中文口语的词表。
+    """
+    raw = record.get("text")
+    if raw is None:
+        messages = record.get("messages")
+        if isinstance(messages, list):
+            parts = [
+                str(entry.get("content", ""))
+                for entry in messages
+                if isinstance(entry, dict)
+            ]
+            raw = "\n".join(part for part in parts if part)
+    if raw is None:
+        return ""
+    return str(raw).strip()
 
 
 def collect_texts(
@@ -208,8 +253,7 @@ def collect_texts(
                 # .json（非 .jsonl）走流式数组解析，避免大文件 MemoryError。
                 if fp.endswith(".json") and not fp.endswith(".jsonl"):
                     for item in iter_json_array_streaming(fp):
-                        raw_text = item.get("text", "")
-                        text = str(raw_text).strip() if raw_text is not None else ""
+                        text = _record_to_text(item)
                         if text:
                             out.write(text + "\n")
                             count += 1
@@ -222,11 +266,11 @@ def collect_texts(
                         if fp.endswith(".jsonl"):
                             try:
                                 item = json.loads(line)
-                                # 只有 JSON 对象才提取 "text" 字段；合法 JSON 但非对象的行
+                                # 只有 JSON 对象才提取文本字段；合法 JSON 但非对象的行
                                 # （字符串/数组/数字等）按普通文本行保留，避免 AttributeError。
                                 if isinstance(item, dict):
-                                    raw_text = item.get("text")
-                                    line = str(raw_text) if raw_text is not None else line
+                                    text = _record_to_text(item)
+                                    line = text if text else line
                             except json.JSONDecodeError:
                                 # 该行可能本来就是普通文本，保留原行继续处理。
                                 pass
@@ -242,63 +286,53 @@ def collect_texts(
     return count
 
 
-def _build_tokenizer(model_type: str, vocab_size: int, show_progress: bool):
-    """构建 Hugging Face Tokenizer 及其对应的 Trainer。
+def _build_tokenizer(vocab_size: int, show_progress: bool) -> tuple[Tokenizer, trainers.BpeTrainer]:
+    """构建 byte-level BPE 分词器与对应的 Trainer。
 
-    BPE 使用 ByteLevel 预分词/解码器，字节级回退可以处理任意 Unicode 文本；
-    unigram 使用 Metaspace（``▁`` 表示空格）作为预分词/解码器。
-    实际传给 tokenizers 的词表大小会先扣掉全部特殊 token，保存后
-    ``len(tokenizer)`` 恰好等于用户传入的 vocab_size。
+    处理流程：
+      1. 以 ByteLevel 的 256 个字节为基础字母表初始化 BPE 模型；
+      2. 先按 Unicode-property 规则切分词边界，再交给 ByteLevel 做字节映射；
+      3. 训练时只做 BPE 合并（特殊 token 稍后追加，确保落在普通子词区间之外）。
     """
     # 词表至少要能放下所有特殊 token，否则无法完成后续包装。
     if vocab_size <= len(SPECIAL_TOKENS):
         raise ValueError(f"vocab_size 必须大于特殊 token 数量 {len(SPECIAL_TOKENS)}")
     backend_vocab_size = vocab_size - len(SPECIAL_TOKENS)
 
-    if model_type == "bpe":
-        # BPE 初始字母表只包含字节表；特殊 token 在训练完成后统一追加，
-        # 避免把聊天控制 token 当成普通子词参与 BPE 合并。
-        initial_alphabet = list(pre_tokenizers.ByteLevel.alphabet())
-        tokenizer = Tokenizer(
-            models.BPE(
-                vocab={token: i for i, token in enumerate(initial_alphabet)},
-                merges=[],
-                unk_token="<unk>",
-            )
-        )
-        # ByteLevel 预分词以字节为单位处理文本，decoder 负责还原空格与 Unicode。
-        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-        trainer = trainers.BpeTrainer(
-            vocab_size=backend_vocab_size,
-            special_tokens=[],
-            initial_alphabet=initial_alphabet,
-            show_progress=show_progress,
-        )
-        tokenizer.decoder = decoders.ByteLevel()
-        return tokenizer, trainer
-
-    # unigram 分支：预置特殊 token 并指定 <unk> 的 id，再交给 UnigramTrainer 训练。
+    # BPE 初始字母表只包含字节表；特殊 token 在训练完成后统一追加，
+    # 避免把聊天控制 token 当成普通子词参与 BPE 合并。
+    initial_alphabet = list(pre_tokenizers.ByteLevel.alphabet())
     tokenizer = Tokenizer(
-        models.Unigram(
-            vocab=[(token, 0.0) for token in SPECIAL_TOKENS],
-            unk_id=SPECIAL_TOKENS.index("<unk>"),
+        models.BPE(
+            vocab={token: i for i, token in enumerate(initial_alphabet)},
+            merges=[],
+            unk_token="<unk>",
         )
     )
-    tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(
-        replacement="\u2581", prepend_scheme="always"
-    )
-    tokenizer.add_special_tokens(list(SPECIAL_TOKENS))
-    trainer = trainers.UnigramTrainer(
-        # UnigramTrainer 会把 <unk> 从目标词表中扣除，这里补回 1，保证最终
-        # ``len(tokenizer) == vocab_size``。
-        vocab_size=backend_vocab_size + 1,
+
+    # NFC 归一化：把组合字符（部分输入法的分解形式）统一成预组合形式，
+    # 避免同一个字因编码形式不同而切出不同的 token 序列。
+    tokenizer.normalizer = normalizers.NFC()
+
+    # 先按语义单元切分，再做字节映射，保证 BPE 合并不会跨越语义边界。
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(
+            pattern=Regex(PRETOKENIZE_PATTERN),
+            behavior="isolated",
+            invert=False,
+        ),
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
+
+    trainer = trainers.BpeTrainer(
+        vocab_size=backend_vocab_size,
         special_tokens=[],
-        unk_token="<unk>",
+        initial_alphabet=initial_alphabet,
         show_progress=show_progress,
     )
-    tokenizer.decoder = decoders.Metaspace(
-        replacement="\u2581", prepend_scheme="always"
-    )
+
+    # ByteLevel 解码器负责把字节映射还原成原始文本（含空格与 Unicode）。
+    tokenizer.decoder = decoders.ByteLevel()
     return tokenizer, trainer
 
 
@@ -306,7 +340,6 @@ def train_tokenizer(
     corpus_path: str | None = None,
     output_dir: str = "./data/tokenizer/",
     vocab_size: int = 32000,
-    model_type: str = "unigram",
     text_column: str | None = None,
     no_progress: bool = False,
     *,
@@ -322,19 +355,22 @@ def train_tokenizer(
 
     执行流程：
     1. collect_texts() 把语料合并成一行一句的临时纯文本；
-    2. _build_tokenizer() 按 model_type 构建 BPE / unigram 并训练；
+    2. _build_tokenizer() 构建 byte-level BPE 分词器并训练；
     3. 包装为 PreTrainedTokenizerFast，配置 bos/eos/unk/pad；
     4. 设置单句/双句模板并 save_pretrained() 输出 tokenizer.json；
     5. 清理临时合并文件与旧版 SentencePiece 遗留文件。
     """
-    if not corpus_path and not corpus_paths:
-        raise ValueError("corpus_path 与 corpus_paths 至少提供一个语料路径")
     # 创建输出目录，目录已存在时不会报错。
     os.makedirs(output_dir, exist_ok=True)
     # 语料合并文件放在输出目录内，训练结束后无论成败都会在 finally 中清理。
     merged_path = os.path.join(output_dir, "_train_corpus.txt")
 
-    corpus_sources = list(corpus_paths) if corpus_paths else [corpus_path]
+    if corpus_paths:
+        corpus_sources = list(corpus_paths)
+    elif corpus_path:
+        corpus_sources = [corpus_path]
+    else:
+        raise ValueError("corpus_path 与 corpus_paths 至少提供一个语料路径")
     total = 0
     for index, source in enumerate(corpus_sources):
         print(f"\n正在汇合语料: {source}")
@@ -353,17 +389,16 @@ def train_tokenizer(
             raise
     print(f"  共收集 {total} 行文本")
 
-    # 按算法构建 tokenizer + trainer；vocab_size 会在内部扣掉特殊 token。
+    # 构建 tokenizer + trainer；vocab_size 会在内部扣掉特殊 token。
     tokenizer, trainer = _build_tokenizer(
-        model_type=model_type,
         vocab_size=vocab_size,
         show_progress=not no_progress and not _in_pycharm(),
     )
-    print(f"\n开始训练 Hugging Face {model_type} tokenizer (vocab_size={vocab_size})...")
+    print(f"\n开始训练 Hugging Face byte-level BPE tokenizer (vocab_size={vocab_size})...")
     try:
         # tokenizers 直接接受文本文件路径列表，内部会流式读取训练样本。
         tokenizer.train([merged_path], trainer=trainer)
-        # BPE 需要在训练后追加特殊 token，确保控制 token 落在普通子词区间之外。
+        # 训练后追加特殊 token，确保控制 token 落在普通子词区间之外。
         tokenizer.add_special_tokens(list(SPECIAL_TOKENS))
     finally:
         if os.path.isfile(merged_path):
@@ -399,7 +434,8 @@ def main():
     """命令行入口：解析参数后调用 train_tokenizer() 完成训练与保存。
 
     快速上手：
-      python train_tokenizer.py --data_format json --vocab_size 8000 --corpus ./data/train_data/ --output ./data/tokenizer/
+      python train_tokenizer.py --data_format json --vocab_size 32000 \
+          --corpus ./data/train_data/ --output ./data/tokenizer/
     """
     parser = argparse.ArgumentParser(
         description="TarsLM Hugging Face fast tokenizer 训练工具"
@@ -415,7 +451,7 @@ def main():
         type=str,
         nargs="+",
         default=None,
-        help="多个语料目录或单文件路径，空格分隔；传入后优先于 --corpus",
+        help="多个语料目录或单文件路径，空格分隔；传入时优先于 --corpus",
     )
     parser.add_argument(
         "--data_format",
@@ -433,15 +469,8 @@ def main():
     parser.add_argument(
         "--vocab_size",
         type=int,
-        default=8000,
+        default=32000,
         help="目标词表大小",
-    )
-    parser.add_argument(
-        "--model_type",
-        type=str,
-        default="unigram",
-        choices=["unigram", "bpe"],
-        help="分词算法：unigram（默认）/bpe",
     )
     parser.add_argument(
         "--text_column",
@@ -461,7 +490,6 @@ def main():
         corpus_paths=args.corpus_paths,
         output_dir=args.output,
         vocab_size=args.vocab_size,
-        model_type=args.model_type,
         text_column=args.text_column,
         no_progress=args.no_progress,
         data_format=args.data_format,

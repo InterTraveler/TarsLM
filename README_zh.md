@@ -1,90 +1,60 @@
 # TarsLM
 
-[English](README.md) | **中文**
+**中文** | [English](README.md)
 
-TarsLM 是一个面向消费级显卡的小型 LLM 预训练项目。它从零实现了 Decoder-Only Transformer，并打通了从 Hugging Face fast tokenizer 训练、语料加载、预训练、对话微调到交互式聊天的完整流程；同时与 Hugging Face 生态兼容，可以直接使用 `Trainer` 训练、`generate()` 推理、`AutoTokenizer` 加载分词器。
+TarsLM 是一个面向**单张消费级显卡**的小规模 LLM 训练项目。它从零实现了一个 decoder-only Transformer，覆盖从训练分词器、加载语料、预训练、对话微调到交互式聊天的完整链路，同时保持与 Hugging Face 生态兼容 —— 可以用 `Trainer` 训练、用 `generate()` 生成、用 `AutoTokenizer` 加载分词器。
 
-代码按模块拆分、中文注释详细、配置开箱即用，既适合在 8GB 显存级别的单卡上训练一个小模型，也适合作为学习 LLM 内部实现的参考工程。
+项目的定位很明确：**在 8GB ~ 24GB 单卡上，用可控的算力预算，训练出一个真正可用的中文小模型。** 为此，架构选择、训练配方和数据管线都向业界开源模型（Llama 3 / Qwen3 / Gemma 3 / OLMo 3）对齐。
 
-## 特性
+## 架构
 
-- 完整训练链路：分词器训练 → JSON 语料加载 → HF Trainer 预训练 → 对话微调 → checkpoint 保存/断点续训 → 采样生成
-- 交互式对话：支持 `tokenizer.apply_chat_template()` 格式化与 `StoppingCriteria` 停止控制
-- Llama 风格架构：RMSNorm + RoPE + SwiGLU + Pre-Norm 残差 + KV Cache + 权重绑定
-- MHA / GQA 可切换：`num_key_value_heads < num_attention_heads` 时自动使用 GQA，节省 KV Cache 显存
-- 可选 MoE：标准 SwiGLU FFN 与 MoE（top-k 稀疏路由）一键切换
-- 显存优化：梯度检查点、fp16/bf16 混合精度、梯度累积
-- Flash Attention 兼容：通过 PyTorch SDPA 在支持的 GPU 上自动选择 FlashAttention 后端
-- 分布式训练可选：`server.yaml` 可启用 DeepSpeed ZeRO-2；其他配置在不使用 `torchrun` 等多进程启动器时按单进程运行
-- Hugging Face 兼容：继承 `PreTrainedModel` + `GenerationMixin`，分词器统一使用 `AutoTokenizer.from_pretrained()` 加载
-- 三套开箱配置：快速调试 / 消费级单卡 / 服务器集群
-- 分层单元测试：从基础模块到完整模型逐层覆盖，固定随机种子保证可复现
+架构与 **Llama 3 系列保持一致**，只是把参数规模等比缩小：
 
-## 模型架构
-
-| 模块 | 文件 | 说明 |
+| 模块 | 实现 | 说明 |
 | --- | --- | --- |
-| 配置 | `model/config.py` | `TarsLMConfig`，继承 `PretrainedConfig` |
-| 位置编码 | `model/rope.py` | RoPE 旋转位置编码，预计算 cos/sin 频率表 |
-| 归一化 | `model/norm.py` | RMSNorm |
-| 注意力 | `model/attention.py` | MHA / GQA / PyTorch SDPA / KV Cache |
-| 前馈网络 | `model/ffn.py` | SwiGLU FFN 与 `TarsLMMoE` |
-| 解码层 | `model/decoder_layer.py` | Pre-Norm + 残差，梯度检查点包装 |
-| 顶层模型 | `model/model.py` | `TarsLMModel`，CLM 损失与 `generate()` |
+| 归一化 | `model/norm.py` | Pre-Norm RMSNorm（eps 1e-6） |
+| 位置编码 | `model/rope.py` | RoPE，base 500000，支持按 `position_ids` 精确定位 |
+| 注意力 | `model/attention.py` | MHA / GQA + PyTorch SDPA（自动启用 FlashAttention 后端）+ KV Cache |
+| 前馈网络 | `model/ffn.py` | SwiGLU，intermediate ≈ 3.5× hidden |
+| Decoder 层 | `model/decoder_layer.py` | Pre-Norm + 残差，支持梯度检查点 |
+| 顶层模型 | `model/model.py` | 嵌入 + N 层 + RMSNorm + lm_head，支持 tied embedding 与 z-loss |
 
-`TarsLMConfig` 主要参数：
+与 Llama 3 相同的几个关键取舍：
 
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `vocab_size` | 8000 | 词表大小，需与分词器一致 |
-| `hidden_size` | 256 | 隐藏层维度 |
-| `num_layers` | 6 | Transformer 层数 |
-| `num_attention_heads` | 8 | Q 头数 |
-| `num_key_value_heads` | 8 | KV 头数，小于 Q 头数时启用 GQA |
-| `intermediate_size` | 1024 | FFN 中间层维度 |
-| `max_seq_len` | 1024 | 最大序列长度 |
-| `use_moe` | True | 是否用 MoE 替换标准 FFN |
-| `num_experts` / `moe_top_k` | 2 / 1 | 专家总数 / 每个 token 激活的专家数 |
-| `rope_theta` | 10000.0 | RoPE 旋转基频 |
+- **无 bias**：所有线性投影都不带偏置。
+- **无 dropout**：预训练阶段业界一律关闭，因此代码里干脆不保留这个开关。
+- **tied embedding**：小模型下共享输入嵌入与输出层可以省下可观参数（Llama 3 8B 用的是独立 lm_head）。
+- **SwiGLU 门控 FFN**。
 
-完整参数说明见 `model/config.py`。
+### 关键训练特性
+
+- **序列打包（sequence packing）**：预训练时把多篇文档拼进同一个定长块，并用**块对角注意力掩码**保证不同文档之间不会互相看见。这样彻底消除了 padding 浪费 —— 有效 token 占比从 ~20% 提升到 100%。
+- **token 预算作为一等公民**：配置里写 `target_tokens`，框架自动换算成 `max_steps`。换模型或换语料时不用重算步数。
+- **z-loss**：约束 logits 的 logsumexp 幅度，提升训练稳定性（PaLM / OLMo 3 采用的做法）。
+- **数据清洗管线**：文档级去重（布隆过滤器）、长度过滤、语言识别（轻量 CJK 占比判定）、NFC 归一化，全部在分词之前完成。
+- **byte-level BPE 分词器**：以 256 个字节为基础，**没有任何未登录字符**，生僻字、emoji、代码符号都能无损还原。配合 NFC 归一化与 Unicode-property 预切分，对中文尤其友好。
 
 ## 快速开始
 
-### 1. 环境准备
+### 1. 环境
 
-Python 3.10+，推荐 3.11；Windows / Linux 均可。
-
-> 本项目按源码方式运行，不提供 pip 命令行入口。请克隆后在项目根目录执行下面的
-> `python ...` 命令。
+需要 Python 3.10+（推荐 3.11）。Windows 与 Linux 均支持。
 
 ```bash
 pip install -r requirements.txt
 ```
 
-开发与测试依赖：
-
-```bash
-pip install -r requirements-dev.txt
-```
-
-PyTorch 需要与本地 CUDA 版本匹配，例如 CUDA 12.4：
+PyTorch 请按本地 CUDA 版本安装，例如 CUDA 12.4：
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 ```
 
-运行 `config/server.yaml` 时还需要安装可选的 DeepSpeed：
-
-```bash
-pip install deepspeed
-```
-
 ### 2. 准备数据
 
-预训练语料放在 `data/train_data/multi/`，对话语料放在 `data/train_data/chat/`，分词器产物保存在 `data/tokenizer/`。支持 `.txt`、`.json`、`.jsonl`、`.parquet` 四种格式，通过 `data_format` 指定后会递归加载。文本统一取自 `text` 字段，parquet 额外支持 `content` 列。
+预训练语料放在 `data/train_data/multi/`，对话语料放在 `data/train_data/chat/`。
 
-**预训练数据**（`data/train_data/multi/train_data.json`）：
+**预训练语料**（`data/train_data/multi/train_data.json`）：
 
 ```json
 [
@@ -93,98 +63,80 @@ pip install deepspeed
 ]
 ```
 
-**对话数据**（`data/train_data/chat/chat_data.json`）：
+**对话语料**（`data/train_data/chat/chat_data.json`）：
 
 ```json
 [
-  {"text": "<|user|>你好，你是谁？<|assistant|>你好！我是 TarsLM。<|end|>"},
-  {"text": "<|user|>再见<|assistant|>再见！祝你愉快！<|end|>"}
+  {
+    "messages": [
+      {"role": "user", "content": "你好，你是谁？"},
+      {"role": "assistant", "content": "你好！我是 TarsLM。"}
+    ]
+  },
+  {
+    "messages": [
+      {"role": "user", "content": "什么是人工智能？"},
+      {"role": "assistant", "content": "人工智能是计算机科学的重要分支。"}
+    ]
+  }
 ]
 ```
 
-> 对话格式使用 `<|user|>` / `<|assistant|>` / `<|end|>` 三个特殊 token 标记角色和轮次边界。`train_tokenizer.py` 会在训练分词器时预留这些 token；`chat_finetune.py` 会校验并兼容旧分词器完成注册，同时设置 `chat_template`，推理时通过 `tokenizer.apply_chat_template()` 格式化对话 prompt。
+对话语料用 messages 结构，标记不手写 —— `<|user|>`、`<|assistant|>`、`<|end|>` 由 `chat_finetune.py` 里的模板渲染，多轮对话只要按顺序把 user / assistant 消息排下去即可。微调时只对助手回复那段计 loss，用户发言和角色标记都置 -100。
 
-### 3. 训练分词器
+对话模式只读 `.json` / `.jsonl`，每个文件一条记录，字段是 `messages`；预训练语料仍支持 `.txt`、`.json`、`.jsonl`、`.parquet`，文本取自 `text` 字段，parquet 额外支持 `content` 列。
 
-新 clone 后可以直接用 bootstrap 脚本一键完成默认分词器、预训练和对话微调：
+对话模式只做去重，长度和语言过滤不套用 —— 预训练配置里的 `min_chars` 是给长文档定的标准，套到对话上会把短对话整条丢掉。
+
+对话格式使用三个特殊 token：`<|user|>`、`<|assistant|>`、`<|end|>`。它们在分词器训练阶段就被预留，不会被当成普通子词学习，因此微调时对应的 embedding 是全新的、可复现的初始化。
+
+### 3. 一键跑通全流程
+
+新 clone 之后，一条命令完成"分词器 → 预训练 → 对话微调"：
 
 ```bash
 python bootstrap.py
 ```
 
-默认会依次执行，训练分词器时同时使用预训练与微调语料：
-
-1. 训练 `config/default.yaml` 所需的分词器；
-2. 运行默认预训练配置；
-3. 在预训练 checkpoint 上运行默认对话微调配置。
-
-如果只需要执行部分阶段，可以使用：
+也可以只跑其中某一段：
 
 ```bash
 python bootstrap.py --skip_pretrain --skip_finetune
 ```
 
-也可以手动训练分词器：
+单独训练分词器：
 
 ```bash
-python train_tokenizer.py --corpus_paths ./data/train_data/multi/ ./data/train_data/chat/ --data_format json --vocab_size 1000 --output ./data/tokenizer/
-```
-
-Python API 中对应参数为 `corpus_paths`：
-
-```python
-from train_tokenizer import train_tokenizer
-
-train_tokenizer(
-    corpus_paths=[
-        "./data/train_data/multi/",
-        "./data/train_data/chat/",
-    ],
-    output_dir="./data/tokenizer/",
-    vocab_size=1000,
-    data_format="json",
-)
+python train_tokenizer.py --corpus_paths ./data/train_data/multi/ ./data/train_data/chat/ \
+    --data_format json --vocab_size 32000 --output ./data/tokenizer/
 ```
 
 `train_tokenizer.py` 参数：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--corpus` | `./data/train_data/multi/` | 语料目录或单个文件路径；传目录时递归加载 |
-| `--corpus_paths` | 无 | 多个语料目录或单文件路径；传入后优先于 `--corpus` |
+| `--corpus` | `./data/train_data/` | 语料目录或单文件路径，目录时递归加载 |
+| `--corpus_paths` | None | 多个语料目录或单文件路径，优先于 `--corpus` |
 | `--data_format` | 必填 | 语料格式：`txt` / `json` / `jsonl` / `parquet` |
-| `--output` | `./data/tokenizer/` | 分词器保存目录 |
-| `--vocab_size` | `8000` | 目标词表大小 |
-| `--model_type` | `unigram` | 分词算法：`bpe` / `unigram` |
-| `--text_column` | 自动识别 | parquet 文本列名；默认自动识别 `text` / `content` |
+| `--output` | `./data/tokenizer/` | 分词器输出目录 |
+| `--vocab_size` | `32000` | 目标词表大小 |
+| `--text_column` | 自动识别 | Parquet 的文本列名 |
 
 ### 4. 预训练
 
-先用冒烟配置验证环境（极小参数规模、少量步数）：
+先用冒烟测试配置验证环境（CPU 也能跑，1 分钟内完成）：
 
 ```bash
 python main_pretrain.py --config config/default.yaml
 ```
 
-消费级单卡配置（较小参数规模、8GB 显存、fp16）：
-
-> 启动前请先把 `config/consumer.yaml` 中的
-> `pretrain.dataset.train_data_path` 和 `finetune.dataset.train_data_path`
-> 修改为实际语料目录；仓库中的 `/data/...` 只是占位路径。
+正式训练使用单卡配置：
 
 ```bash
 python main_pretrain.py --config config/consumer.yaml
 ```
 
-服务器集群配置使用 DeepSpeed ZeRO-2，需要先安装可选的 `deepspeed` 依赖，并把
-`config/server.yaml` 中的预训练和微调语料路径改成实际路径：
-
-```bash
-torchrun --nproc_per_node=8 main_pretrain.py --config config/server.yaml
-```
-
-> `config/server.yaml` 面向 8×A100/H100，约 6.7B 总参数，普通本地环境会显存溢出，
-> 不建议在本地开发机上启动该配置。该 DeepSpeed ZeRO-2 路径目前尚未完成端到端实测。
+> `config/consumer.yaml` 里的 `/data/pretrain_corpus/` 与 `/data/tokenizer/` 是占位路径，启动前请改成实际语料目录。
 
 ### 5. 断点续训
 
@@ -192,83 +144,38 @@ torchrun --nproc_per_node=8 main_pretrain.py --config config/server.yaml
 python main_pretrain.py --config config/consumer.yaml --resume latest
 ```
 
-### 6. 文本生成测试
-
-加载最新 checkpoint 并生成文本：
+### 6. 对话微调
 
 ```bash
-python eval.py
-```
-
-代码中直接使用：
-
-```python
-from transformers import AutoTokenizer
-
-from model.model import TarsLMModel
-
-tokenizer = AutoTokenizer.from_pretrained("./data/tokenizer/")
-model = TarsLMModel.from_pretrained("./checkpoints/checkpoint-100")
-
-inputs = tokenizer("人工智能", return_tensors="pt")
-output_ids = model.generate(
-    **inputs,
-    max_new_tokens=64,
-    do_sample=True,
-    top_p=0.95,
-    pad_token_id=tokenizer.pad_token_id,
-    eos_token_id=tokenizer.eos_token_id,
-)
-print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
-```
-
-### 7. 对话微调
-
-在预训练 checkpoint 基础上，用对话数据继续训练（全量微调）：
-
-```bash
-# 微调 debug 配置
-python chat_finetune.py --config config/default.yaml
-
-# 微调消费级单卡配置
-# 同样需要先修改 consumer.yaml 中的 /data/chat_corpus/ 为实际路径
 python chat_finetune.py --config config/consumer.yaml
-
-# 微调服务器集群配置
-# server.yaml 使用 /data/chat_corpus/ 占位路径，也需要先改成实际路径
-python chat_finetune.py --config config/server.yaml
 ```
 
-`chat_finetune.py` 参数：
+### 7. 对话
 
-| 参数 | 说明 |
-| --- | --- |
-| `--config` | 配置文件路径，默认 `config/default.yaml` |
-| `--max_steps` | 覆盖最大训练步数 |
-| `--resume` | `latest`/`true` 自动恢复最新微调 checkpoint，或指定具体路径 |
-| `--seed` | 随机种子，默认 `42` |
-
-### 8. 交互式对话
-
-加载微调后的模型，启动终端对话：
+交互模式（自动携带多轮上下文，`clear` 清空历史，`exit` / `quit` 退出）：
 
 ```bash
 python chat.py
+```
+
+单次模式（生成一段回复后退出，适合脚本化调用）：
+
+```bash
+python chat.py --prompt "介绍一下你自己"
 ```
 
 `chat.py` 参数：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--checkpoint_dir` | `./checkpoints_chat` | 微调输出目录（自动选择最新 checkpoint-n） |
-| `--tokenizer` | 自动推断 | 分词器目录；默认从 checkpoint 目录或上级目录推断 |
+| `--checkpoint_dir` | `./checkpoints_chat` | 微调输出目录，自动选最新的 `checkpoint-n` |
+| `--tokenizer` | 自动推断 | 分词器目录 |
+| `--prompt` | None | 给出则进入单次模式，否则进入交互模式 |
 | `--max_new_tokens` | `128` | 每次回复最多生成的 token 数 |
 | `--temperature` | `0.8` | 采样温度 |
 | `--top_p` | `0.95` | Nucleus 采样阈值 |
 
-每次对话为全新会话，不携带历史记录。输入 `exit` 或 `quit` 退出。
-
-### 9. 查看训练曲线
+### 8. 查看训练曲线
 
 ```bash
 tensorboard --logdir ./checkpoints
@@ -276,96 +183,102 @@ tensorboard --logdir ./checkpoints
 
 ## 命令行参数
 
-`main_pretrain.py` 支持通过命令行覆盖 YAML 配置：
+`main_pretrain.py` 支持从命令行覆盖 YAML 配置：
 
 | 参数 | 说明 |
 | --- | --- |
 | `--config` | 配置文件路径，默认 `config/default.yaml` |
 | `--max_steps` | 覆盖最大训练步数 |
-| `--resume` | `latest`/`true` 自动恢复最新 checkpoint，或指定具体路径 |
-| `--train_data_path` | 覆盖语料目录，递归加载 `dataset.data_format` 指定格式的文件 |
+| `--resume` | `latest`/`true` 自动找最新 checkpoint，或指定路径 |
+| `--train_data_path` | 覆盖语料目录，递归加载配置指定格式的文件 |
 | `--seed` | 随机种子，默认 `42` |
 
-验证集按文件名 `eval_*` / `valid_*` 前缀自动识别；不存在验证文件时跳过评估。
+验证集文件按 `eval_*` / `valid_*` 前缀自动识别；找不到时跳过评估。
 
 ## 配置文件
 
-项目提供三套开箱配置，预训练与微调共用：
+项目只保留两份配置，职责清晰：
 
-| 文件 | 目标硬件 | 模型规模 | 混合精度 | 说明 |
+| 文件 | 目标硬件 | 模型规模 | 用途 |
+| --- | --- | --- | --- |
+| `config/default.yaml` | 任意 CPU/GPU | ~1M | 冒烟测试：验证整条管线（含打包路径）跑通，分钟级完成 |
+| `config/consumer.yaml` | 8GB ~ 24GB 单卡 | ~150M | 正式训练：单卡主力配置 |
+
+每个 YAML 按 `model` / `pretrain` / `finetune` 三个顶层区块组织。预训练和微调的超参分别位于 `pretrain` 与 `finetune` 下的 `training`、`dataset`、`paths` 子段。`finetune` 段仅在微调时读取，且只覆盖预训练配置中的同名字段。
+
+### 模型规模速查
+
+模型规格与语料规模必须匹配 —— 参数量过大会导致 token/param 严重不足（业界经验值是 20 token/param）。换档时只需改三个数字：
+
+| 参数量 | `hidden_size` | `num_layers` | `intermediate_size` | 适配语料 |
 | --- | --- | --- | --- | --- |
-| `config/default.yaml` | 任意 CPU/GPU | 极小参数 | 关闭 | 快速冒烟测试，少量步数验证链路 |
-| `config/consumer.yaml` | 8GB 单卡 | 较小参数 | fp16 | GQA + 梯度检查点，适合个人日常训练 |
-| `config/server.yaml` | 8 x A100/H100 | 较大参数 | bf16 | MoE 8 专家 + PyTorch SDPA + DeepSpeed ZeRO-2 大规模预训练；尚未完成端到端实测 |
+| ~57M | 512 | 12 | 1792 | 10 亿 token |
+| ~150M | 768 | 16 | 2688 | 30 亿 token |
+| ~305M | 1024 | 20 | 3584 | 50-100 亿 token |
 
-> 模型规模按当前代码实际实例化统计，与部分 YAML 注释中的估算值可能存在差异。
+### 显存提示
 
-每个 YAML 按 `model`、`moe`、`hardware`、`pretrain`、`finetune` 五个顶层区块组织；预训练和微调的训练超参分别位于 `pretrain` 和 `finetune` 下的 `training`、`dataset`、`paths` 子段。`finetune` 段仅在微调时读取，并只覆盖预训练配置中的同名字段。
-
-服务器配置额外使用 `config/deepspeed_zero2.json` 启用 DeepSpeed ZeRO-2，但该分布式路径目前尚未完成端到端实测。`hardware.deepspeed_config` 不存在、为 `null` 或 `false` 时，不会传入 DeepSpeed 配置；是否分布式训练由启动器决定。直接运行 `python main_pretrain.py` 为单进程，使用 `torchrun --nproc_per_node=...` 才启用多进程分布式训练。
+显存的主要开销是 `logits`（`batch × seq × vocab`）。在 8GB 卡上建议 `max_seq_len: 2048` + `batch_size: 4`；24GB 卡可放宽到 `seq_len: 4096` + `batch_size: 12`，或把 `max_seq_len` 提到 4096 而保持 batch 较小。
 
 ## 项目结构
 
 ```text
 TarsLM/
-├── config/                     # 训练配置（预训练与微调共用）
-│   ├── default.yaml            # 预训练冒烟配置
-│   ├── consumer.yaml           # 消费级单卡预训练
-│   ├── server.yaml             # 服务器集群预训练
-│   └── deepspeed_zero2.json    # 服务器 ZeRO-2 分布式配置
-├── common/                     # 公共工具
+├── config/
+│   ├── default.yaml            # 冒烟测试配置
+│   └── consumer.yaml           # 单卡正式训练配置
+├── common/
 │   ├── __init__.py
-│   ├── checkpoint.py           # checkpoint 自动发现
-│   ├── data_io.py              # 公共文件解析工具
-│   └── training_utils.py       # 训练配置合并与 DeepSpeed 路径解析
-├── data/                       # 数据与分词器
+│   ├── checkpoint.py           # Checkpoint 自动发现
+│   ├── data_io.py              # 共享文件解析辅助函数
+│   └── training_utils.py       # 配置合并、路径解析、token 预算换算
+├── data/
 │   ├── __init__.py
+│   ├── data_loader.py          # 语料发现、过滤、打包、collator
 │   ├── train_data/             # 训练语料
-│   │   ├── chat/               # 对话微调语料
+│   │   ├── chat/               # 对话语料
 │   │   │   ├── chat_data.json
 │   │   │   └── eval_chat_data.json
 │   │   └── multi/              # 预训练语料
 │   │       ├── eval_data.json
 │   │       └── train_data.json
-│   ├── tokenizer/              # 分词器产物，包含 tokenizer.json（gitignore）
-│   └── data_loader.py          # 训练/验证数据加载
-├── model/                      # 模型核心代码
-│   ├── config.py
-│   ├── rope.py
-│   ├── norm.py
+│   └── tokenizer/              # 分词器产物（tokenizer.json 已被 gitignore）
+├── model/
+│   ├── __init__.py
 │   ├── attention.py
-│   ├── ffn.py
+│   ├── config.py
 │   ├── decoder_layer.py
+│   ├── ffn.py
 │   ├── model.py
-│   └── __init__.py
+│   ├── norm.py
+│   └── rope.py
 ├── tests/                      # 分层单元测试
 │   ├── __init__.py
 │   ├── conftest.py
+│   ├── utils.py
 │   ├── test_data_loading.py
 │   ├── test_training_config.py
 │   ├── test_bootstrap.py
 │   ├── test_checkpoint.py
 │   ├── test_config_validation.py
 │   ├── test_tokenizer_integration.py
+│   ├── test_packing.py
 │   ├── test_l1_rope.py
 │   ├── test_l2_rmsnorm.py
 │   ├── test_l3_rotary.py
 │   ├── test_l4_attention.py
 │   ├── test_l5_ffn.py
 │   ├── test_l6_decoder.py
-│   ├── test_l7_model.py
-│   └── utils.py
-├── checkpoints/                # 预训练产物（gitignore）
-├── checkpoints_chat/           # 对话微调产物（gitignore）
+│   └── test_l7_model.py
+├── checkpoints/                # 预训练产物（gitignored）
+├── checkpoints_chat/           # 微调产物（gitignored）
 ├── main_pretrain.py            # 预训练入口
-├── bootstrap.py                # 一键生成分词器并完成预训练、微调
+├── bootstrap.py                # 一键：分词器 + 预训练 + 微调
 ├── chat_finetune.py            # 对话微调入口
-├── chat.py                     # 交互式对话
-├── eval.py                     # 文本生成测试入口
+├── chat.py                     # 交互 / 单次对话
 ├── train_tokenizer.py          # 分词器训练脚本
-├── pyproject.toml              # 项目元数据与 lint 配置
+├── pyproject.toml
 ├── requirements.txt
-├── requirements-dev.txt
 └── .gitignore
 ```
 
@@ -375,15 +288,17 @@ TarsLM/
 pytest tests/ -v
 ```
 
-测试从 RoPE、RMSNorm 等基础模块到完整模型端到端、过拟合、权重绑定、KV Cache、HF 接口均有覆盖。测试自动选择 CPU / CUDA，并通过全局与逐用例随机种子保证可复现。
+测试覆盖基础模块（RoPE / RMSNorm）、注意力、FFN、Decoder、完整模型、打包掩码的因果性与文档隔离性、数据过滤、配置合并与 token 预算换算，以及过拟合、权重共享、KV Cache、Hugging Face 接口等端到端行为。测试会自动选择 CPU 或 CUDA，并对全局与单用例分别固定随机种子以保证可复现。
 
 ## 致谢
 
 - [Llama (Meta)](https://arxiv.org/abs/2302.13971)：RMSNorm、RoPE、SwiGLU、GQA 等架构设计
+- [Qwen3 Technical Report](https://arxiv.org/abs/2505.09388)：byte-level BPE 的中文处理、z-loss 等训练配方
+- [OLMo 3](https://arxiv.org/abs/2512.13961)：z-loss、数据清洗与配方透明度的参考
 - [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers)：fast tokenizer 训练与序列化
 - [Hugging Face Transformers](https://github.com/huggingface/transformers)：模型接口与 Trainer 训练框架
 - [PyTorch](https://pytorch.org/)：核心计算框架
 
-## License
+## 许可
 
-MIT. 详见 [LICENSE](LICENSE)。
+MIT。见 [LICENSE](LICENSE)。

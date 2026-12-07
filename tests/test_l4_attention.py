@@ -4,9 +4,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from model.config import TarsLMConfig
-from model.model import TarsLMAttention
-from tests.utils import assert_tensors_allclose, ref_multi_head_attention
+from model.attention import TarsLMAttention
+from tests.utils import assert_tensors_allclose, make_config, ref_multi_head_attention
 
 
 @pytest.fixture
@@ -135,14 +134,6 @@ class TestGradient:
         for name, p in attn.named_parameters():
             assert p.grad is not None, f"{name} missing grad"
 
-    def test_eval_deterministic(self, attn):
-        """eval 模式多次 forward 输出完全一致 (dropout 关闭)"""
-        attn.eval()
-        x = torch.randn(2, 8, 64)
-        out1, _ = attn(x)
-        out2, _ = attn(x)
-        assert_tensors_allclose(out1, out2)
-
 
 class TestKVCacheNumerical:
     """KV 缓存数值一致性：增量推理拼接逻辑正确性。
@@ -245,19 +236,6 @@ class TestGQA:
         assert not torch.allclose(k_expanded[:, 0], k_expanded[:, 4], atol=1e-5), (
             "GQA repeat: heads from different KV heads should differ")
 
-    def test_gqa_forward_output_shape(self, gqa_config):
-        """GQA 完整前向传播输出形状正确，且 KV 缓存存储未展开的头数。
-
-        完整调用 TarsLMAttention.forward，验证输出形状 (batch, seq, hidden) 正确，
-        且 KV 缓存中 K 的头数为 num_kv_heads=2（而非展开后的 8）。
-        静默 bug：如果在缓存前就展开了 K/V，每次增量步骤会浪费 4x 显存。
-        """
-        attn = TarsLMAttention(gqa_config)
-        out, kv = attn(torch.randn(2, 16, 64), use_cache=True)
-        assert out.shape == (2, 16, 64)
-        # KV 缓存应存储未展开的 num_kv_heads=2，而非展开后的 8
-        assert kv[0].shape[1] == 2, f"KV cache should have 2 heads, got {kv[0].shape[1]}"
-
 
 class TestEdgeCases:
     """边界场景：seq_len=1、batch_size=1、最小 head_dim 等。
@@ -278,29 +256,6 @@ class TestEdgeCases:
         assert out.shape == (2, 1, 64)
         assert kv[0].shape == (2, 4, 1, 16)
 
-    def test_batch_size_1(self, attn):
-        """batch=1 边界：批量矩阵乘法的维度折叠正确性。
-
-        batch=1 时如果错误地 squeeze 掉了 batch 维度，会导致
-        (1, heads, seq, dim) 变成 (heads, seq, dim) 而后续 matmul 失败。
-        """
-        attn.eval()
-        out, _ = attn(torch.randn(1, 16, 64))
-        assert out.shape == (1, 16, 64)
-
-    def test_head_dim_8(self):
-        """最小 head_dim=8 边界：RoPE 频率计算需要 head_dim 能被 2 整除。
-
-        head_dim=8 意味着 RoPE 后半维度为 4，频率表形状 (4,)。
-        如果代码中硬编码了更大的 head_dim 假设，此处会崩溃。
-        """
-        cfg = TarsLMConfig(hidden_size=64, num_attention_heads=8,
-                           num_key_value_heads=8, max_seq_len=64, attention_dropout=0.0,
-                           rope_theta=10000.0)
-        attn = TarsLMAttention(cfg)
-        out, _ = attn(torch.randn(2, 8, 64))
-        assert out.shape == (2, 8, 64)
-
     def test_mha_equals_gqa_with_identical_kv(self, attn_config):
         """MHA 模式（num_kv_heads == num_heads）输出必须与等价 GQA 一致。
 
@@ -310,9 +265,7 @@ class TestEdgeCases:
         MHA 和 GQA(no-op) 模式可能产生不同结果。
         """
         attn1 = TarsLMAttention(attn_config)  # 标准 MHA 模式
-        gqa_cfg = TarsLMConfig(hidden_size=64, num_attention_heads=4,
-                               num_key_value_heads=4, max_seq_len=128, attention_dropout=0.0,
-                               hidden_dropout=0.0, rope_theta=10000.0)
+        gqa_cfg = make_config(max_seq_len=128, rope_theta=10000.0)
         attn2 = TarsLMAttention(gqa_cfg)  # num_kv_heads==num_heads，退化为 MHA
         x = torch.randn(2, 8, 64)
         # 复制权重

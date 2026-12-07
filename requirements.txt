@@ -33,14 +33,7 @@ pyyaml>=6.0
 tqdm>=4.66.0
 tensorboard>=2.14.0
 
-# 模型序列化（可选）
+# 模型序列化
 safetensors>=0.4.0
 
-# ONNX导出（可选）
-# onnx>=1.14.0
-# onnxruntime>=1.15.0
-
 # FlashAttention 由 PyTorch SDPA 在受支持的 GPU 上自动启用，无需额外安装。
-
-# 分布式训练（server.yaml 的 ZeRO-2 配置需要，可选）
-# deepspeed>=0.12.0

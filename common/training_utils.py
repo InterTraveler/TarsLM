@@ -1,26 +1,50 @@
 """训练配置辅助函数。
 
-预训练入口和对话微调入口共用本模块，用来处理三件容易混淆的事情：
+预训练入口和对话微调入口共用本模块，用来处理五件容易混淆的事情：
 
 1. 把 YAML 中嵌套的 ``pretrain`` 配置提升到顶层；
 2. 在预训练默认值之上叠加 ``finetune`` 覆盖值；
-3. 判断是否启用 DeepSpeed，并把相对路径统一解析为项目内绝对路径。
+3. 把相对路径统一解析为项目内绝对路径；
+4. 把 token 预算与 warmup 比例换算成具体的训练步数；
+5. 按 transformers 版本给出"梯度检查点"训练参数的新旧名称。
 
 这些函数只处理配置字典和路径，不创建模型、不加载数据，因此可以在普通
-CPU 环境下安全测试，不会触发服务器规模模型的显存溢出。
+CPU 环境下安全测试，不会触发模型构建导致的显存溢出。
 """
 
+import math
+from dataclasses import fields as dc_fields
 from pathlib import Path
 from typing import Any
 
 import torch
+from transformers import TrainingArguments
+
+# transformers v5 把 TrainingArguments.gradient_checkpointing 更名为
+# activation_checkpointing（旧名仍可用但会告警，v6 删除），v4 只有旧名。
+_SUPPORTS_ACTIVATION_CHECKPOINTING = (
+    "activation_checkpointing" in {f.name for f in dc_fields(TrainingArguments)}
+)
+
+
+def activation_checkpointing_arg(enabled: bool) -> dict[str, bool]:
+    """返回当前 transformers 版本对应的"梯度检查点"训练参数。"""
+    if _SUPPORTS_ACTIVATION_CHECKPOINTING:
+        return {"activation_checkpointing": enabled}
+    return {"gradient_checkpointing": enabled}
+
+
+def accelerator_available() -> bool:
+    """是否存在可用加速器（GPU 等）：纯 CPU 环境应关闭 dataloader_pin_memory。"""
+    if hasattr(torch, "accelerator"):  # torch >= 2.6
+        return torch.accelerator.is_available()
+    return torch.cuda.is_available()
+
 
 TRAINING_REQUIRED_FIELDS = (
     "batch_size",
     "gradient_accumulation_steps",
     "learning_rate",
-    "warmup_steps",
-    "max_steps",
     "lr_scheduler",
     "max_grad_norm",
     "weight_decay",
@@ -70,7 +94,7 @@ def _require_positive_int(cfg: dict[str, Any], section: str, field: str) -> None
 
 def validate_training_config(cfg: dict[str, Any]) -> None:
     """校验预训练与微调入口所需的配置结构。"""
-    required_sections = ("model", "moe", "hardware", "training", "dataset", "paths")
+    required_sections = ("model", "training", "dataset", "paths")
     missing = [section for section in required_sections if section not in cfg]
     if missing:
         raise ValueError(f"配置文件缺少顶层字段: {', '.join(missing)}")
@@ -93,6 +117,13 @@ def validate_training_config(cfg: dict[str, Any]) -> None:
         raise TypeError("training.use_mixed_precision 必须为布尔值")
     if training["precision"] not in {"fp16", "bf16"}:
         raise ValueError("training.precision 仅支持 fp16 或 bf16")
+
+    # 训练步数：max_steps 与 target_tokens 二选一（由 resolve_training_steps 换算）
+    if not training.get("max_steps") and not training.get("target_tokens"):
+        raise ValueError("training 必须提供 max_steps 或 target_tokens 之一")
+    # 预热：warmup_steps 与 warmup_ratio 二选一
+    if not training.get("warmup_steps") and not training.get("warmup_ratio"):
+        raise ValueError("training 必须提供 warmup_steps 或 warmup_ratio 之一")
 
     dataset = cfg["dataset"]
     if not dataset.get("data_format"):
@@ -147,48 +178,67 @@ def apply_finetune_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
         # 先复制已有默认值，再更新微调字段，避免破坏继承关系。
         section_cfg = dict(merged.get(section) or {})
         section_cfg.update(finetune[section])
+
+        # warmup_steps 与 warmup_ratio 二选一（见 resolve_training_steps）。
+        # 微调段显式给了哪个就以哪个为准，另一个要清掉：继承来的 warmup_steps
+        # 会让 warmup_ratio 失效，配置里写的比例根本没被用上。
+        if finetune[section].get("warmup_ratio"):
+            section_cfg.pop("warmup_steps", None)
+        elif finetune[section].get("warmup_steps"):
+            section_cfg.pop("warmup_ratio", None)
+
+        # 同理：显式给了 target_tokens 时，别让继承的 max_steps 抢先。
+        if finetune[section].get("target_tokens") and not finetune[section].get("max_steps"):
+            section_cfg.pop("max_steps", None)
+
         merged[section] = section_cfg
 
     return merged
 
 
-def resolve_deepspeed_config_path(
-    cfg: dict[str, Any],
-    project_root: Path | None = None,
-) -> str | None:
-    """解析可选的 DeepSpeed 配置文件路径。
+def resolve_training_steps(cfg: dict[str, Any]) -> dict[str, Any]:
+    """把 token 预算与 warmup 比例换算成 ``max_steps`` / ``warmup_steps``。
 
-    设计目标是完全向后兼容：
+    换算规则（显式值优先）：
 
-    - 字段不存在、为 ``null``、为 ``false`` 或空字符串时，返回 ``None``，
-      继续使用原来的 DDP 行为；
-    - 字段为字符串时，按项目根目录解析相对路径，避免从其他工作目录启动时
-      找不到配置；绝对路径则原样返回；
-    - 字段为其他类型时直接抛出 ``ValueError``。
+    - ``max_steps`` 显式给出时直接使用；否则用 ``target_tokens`` 除以
+      每个 optimizer step 消耗的 token 数推导。
+    - ``warmup_steps`` 显式给出时直接使用；否则用 ``warmup_ratio``
+      乘以 ``max_steps`` 推导。
 
-    ``project_root`` 用于单元测试注入临时目录；生产代码应传入项目根目录。
+    每个 step 的 token 数 = max_seq_len × batch_size × gradient_accumulation_steps。
+    非打包模式下批次按实际长度补齐，实际参与训练的 token 会少于这个估算。
+
+    就地修改并返回 ``cfg``。
     """
-    root = (
-        Path(project_root)
-        if project_root is not None
-        else Path(__file__).resolve().parent.parent
-    )
-    hardware = cfg.get("hardware") or {}
-    value = hardware.get("deepspeed_config")
+    training = cfg.get("training")
+    if not training:
+        raise ValueError("配置缺少 training 段，无法推导训练步数")
 
-    if value is None or value is False or value == "":
-        return None
-    if not isinstance(value, str):
-        raise TypeError(
-            "hardware.deepspeed_config 必须是字符串路径，"
-            "也可以省略、设为 null 或 false 以保持 DDP"
-        )
+    model = cfg.get("model") or {}
+    seq_len = model.get("max_seq_len")
+    batch_size = training.get("batch_size")
+    accum = training.get("gradient_accumulation_steps")
+    if not seq_len or not batch_size or not accum:
+        raise ValueError("推导训练步数需要 model.max_seq_len 与 training.batch_size/gradient_accumulation_steps")
 
-    path = Path(value)
-    if path.is_absolute():
-        return str(path)
+    tokens_per_step = int(seq_len) * int(batch_size) * int(accum)
+    if tokens_per_step <= 0:
+        raise ValueError("每个 optimizer step 的 token 数必须大于 0")
 
-    return str((root / path).resolve())
+    if not training.get("max_steps"):
+        target_tokens = training.get("target_tokens")
+        if not target_tokens:
+            raise ValueError("training 必须提供 max_steps 或 target_tokens 之一")
+        training["max_steps"] = math.ceil(float(target_tokens) / tokens_per_step)
+
+    if not training.get("warmup_steps"):
+        warmup_ratio = training.get("warmup_ratio")
+        if warmup_ratio is None:
+            raise ValueError("training 必须提供 warmup_steps 或 warmup_ratio 之一")
+        training["warmup_steps"] = max(1, round(float(warmup_ratio) * training["max_steps"]))
+
+    return cfg
 
 
 def resolve_config_paths(cfg: dict[str, Any], project_root: Path) -> dict[str, Any]:

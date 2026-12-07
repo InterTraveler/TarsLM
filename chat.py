@@ -3,10 +3,15 @@
 
 使用 HF 标准的 tokenizer.apply_chat_template() 格式化对话，
 并通过 StoppingCriteria 在生成到 <|end|> 或 <|user|> 时停止。
+
+提供两种模式：
+- 交互模式（默认）：终端多轮对话，自动携带历史上下文；
+- 单次模式（--prompt）：生成一段回复后退出，适合脚本化调用与冒烟检查。
 """
 
 import argparse
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -15,6 +20,14 @@ from transformers import AutoTokenizer, StoppingCriteria, StoppingCriteriaList
 from common.checkpoint import find_latest_checkpoint
 from common.training_utils import resolve_device
 from model.model import TarsLMModel
+
+# 模型输出可能包含生僻字或 emoji，而中文 Windows 控制台默认是 GBK 码页，
+# 直接 print 会抛 UnicodeEncodeError。这里统一切到 UTF-8。
+if os.name == "nt":
+    import ctypes
+
+    ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # pyright: ignore[reportAttributeAccessIssue]
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -37,7 +50,7 @@ class StopOnTokens(StoppingCriteria):
         self.stop_token_ids = stop_token_ids
 
     def __call__(self, input_ids: torch.LongTensor,
-                 scores: torch.FloatTensor, **kwargs) -> bool:
+                 scores=None, **kwargs) -> bool:
         """每生成一步后由框架调用，检查 batch 中第一个样本的最后一个 token。"""
         for stop_id in self.stop_token_ids:
             if input_ids[0, -1] == stop_id:
@@ -45,27 +58,11 @@ class StopOnTokens(StoppingCriteria):
         return False
 
 
-def parse_args():
-    """解析命令行参数。"""
-    p = argparse.ArgumentParser(description="TarsLM 交互式对话")
-    p.add_argument("--checkpoint_dir", type=str, default=str(PROJECT_ROOT / "checkpoints_chat"),
-                   help="微调后的 checkpoint 根目录（自动选最新）或具体 checkpoint-n 目录")
-    p.add_argument("--tokenizer", type=str, default=None,
-                   help="分词器目录；默认从 checkpoint 目录或其上级目录自动推断")
-    p.add_argument("--max_new_tokens", type=int, default=128,
-                   help="每次回复最多生成的新 token 数量")
-    p.add_argument("--temperature", type=float, default=0.8,
-                   help="采样温度，<1 更确定，>1 更多样")
-    p.add_argument("--top_p", type=float, default=0.95,
-                   help="Nucleus 采样累积概率阈值")
-    return p.parse_args()
-
-
 def clean_response(raw_text: str) -> str:
     """从模型原始输出中提取干净的助手回复文本。
 
     使用 skip_special_tokens=True 解码后,特殊 token 已被 HF 框架滤除，
-    此函数只需要处理首尾空白和空回复情况。
+    本函数只需要处理首尾空白和空回复情况。
     """
     text = raw_text.strip()
     if not text:
@@ -73,16 +70,80 @@ def clean_response(raw_text: str) -> str:
     return text
 
 
+def build_prompt(tokenizer, messages: list[dict]) -> str:
+    """把对话历史渲染成模型输入。
+
+    训练时 data_loader 默认 add_special_tokens=True，每个序列以 <s> 开头，
+    推理时同样补上 <s>，确保位置编码和注意力模式与训练一致。
+    """
+    rendered = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    return tokenizer.bos_token + rendered
+
+
+def trim_history(tokenizer, messages: list[dict], max_context: int) -> list[dict]:
+    """从最旧的轮次开始丢弃消息，直到 prompt 长度落回 max_context 以内。
+
+    至少保留最后一条（当前用户输入），避免出现空上下文。
+    """
+    while len(messages) > 1:
+        candidate = build_prompt(tokenizer, messages)
+        length = len(tokenizer(candidate, add_special_tokens=False)["input_ids"])
+        if length <= max_context:
+            break
+        messages.pop(0)
+        while len(messages) > 1 and messages[0].get("role") != "user":
+            messages.pop(0)
+    return messages
+
+
+def generate_reply(model, tokenizer, prompt: str, args, stop_ids: list,
+                   stopping_criteria, max_context: int) -> str:
+    """用给定的 prompt 生成一段助手回复。"""
+    inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
+    input_ids = inputs["input_ids"]
+    if input_ids.shape[1] > max_context:
+        # 右截断会切掉结尾的 <|assistant|>，改为保留 BOS 和最后 max_context-1 个 token。
+        input_ids = torch.cat(
+            [input_ids[:, :1], input_ids[:, 1 - max_context:]], dim=1
+        )[:, :max_context]
+        inputs["input_ids"] = input_ids
+        inputs["attention_mask"] = torch.ones_like(input_ids)
+    inputs = {key: value.to(model.device) for key, value in inputs.items()}
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs.get("attention_mask"),
+            max_new_tokens=args.max_new_tokens,
+            do_sample=True,
+            temperature=args.temperature,
+            top_k=50,
+            top_p=args.top_p,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=3,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=stop_ids,
+            stopping_criteria=stopping_criteria,
+        )
+
+    # 只解码新生成部分（去掉 prompt 部分）
+    prompt_len = inputs["input_ids"].shape[1]
+    new_tokens = output_ids[0][prompt_len:]
+    # 将可能越界的 token ID 替换为 unk
+    new_tokens[new_tokens >= len(tokenizer)] = tokenizer.unk_token_id
+    # skip_special_tokens=True:
+    #   解码时跳过 <|user|> / <|assistant|> / <|end|> 等特殊 token，
+    #   避免这些对话控制 token 出现在最终回复文本中。
+    return clean_response(tokenizer.decode(new_tokens, skip_special_tokens=True))
+
+
 def main():
     args = parse_args()
 
-    print("=" * 50)
-    print("  TarsLM 对话模式")
-    print("  输入 'exit' 或 'quit' 退出对话（每次对话为全新会话）")
-    print("=" * 50)
-
     # ============================================================
-    #  第 1 步：定位 checkpoint，再加载分词器与模型
+    #  第 1 步：定位 checkpoint，加载分词器与模型
     # ============================================================
     checkpoint_dir = find_latest_checkpoint(args.checkpoint_dir, prefix="[chat]")
 
@@ -96,7 +157,7 @@ def main():
     print("[chat] 加载分词器...")
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
 
-    # 验证 chat_template 已就位：缺失时直接退出，避免后续在
+    # 验证 chat_template 已就位：缺失时直接退出，避免在
     # apply_chat_template() 内部抛出难以理解的模板渲染错误。
     if tokenizer.chat_template is None:
         print(
@@ -108,12 +169,10 @@ def main():
         )
         raise SystemExit(1)
 
-    # 使用 TarsLMModel.from_pretrained() 恢复完整模型
-    # —— HF 标准接口，框架自动读取 config.json + model.safetensors
     print("[chat] 加载模型...")
     device = resolve_device()
     model = TarsLMModel.from_pretrained(checkpoint_dir)
-    model.to(device)
+    model.to(device)  # pyright: ignore[reportArgumentType]
     model.eval()
 
     if args.max_new_tokens >= model.config.max_seq_len:
@@ -149,10 +208,26 @@ def main():
     print(f"[chat] 停止 token ID 列表: {stop_ids}")
     print()
 
+    max_context = model.config.max_seq_len - args.max_new_tokens
+
     # ============================================================
-    #  第 3 步：交互式对话循环
+    #  第 3 步：单次模式（--prompt）或交互模式
     # ============================================================
-    # 每次对话为全新会话，不携带历史记录
+    if args.prompt is not None:
+        messages = [{"role": "user", "content": args.prompt}]
+        reply = generate_reply(
+            model, tokenizer, build_prompt(tokenizer, messages), args,
+            eos_list, stopping_criteria, max_context,
+        )
+        print(reply)
+        return
+
+    print("=" * 50)
+    print("  TarsLM 对话模式")
+    print("  输入 'exit' 或 'quit' 退出对话")
+    print("=" * 50)
+
+    messages: list[dict] = []
 
     while True:
         try:
@@ -168,68 +243,41 @@ def main():
         if user_input.lower() in ("exit", "quit"):
             print("再见！")
             break
-        # 每次对话已是全新会话，无需手动清空
+        # 清空历史
         if user_input.lower() == "clear":
+            messages.clear()
+            print("[chat] 已清空对话历史\n")
             continue
 
-        # ---- 设置当前用户消息（每轮独立，不累积历史） ----
-        messages = [{"role": "user", "content": user_input}]
+        # ---- 追加当前用户消息，并按需裁剪历史 ----
+        messages.append({"role": "user", "content": user_input})
+        messages = trim_history(tokenizer, messages, max_context)
 
-        # ---- 用 apply_chat_template() 格式化 prompt ----
-        # tokenize=False 返回格式化后的字符串，add_generation_prompt=True 在末尾追加 <|assistant|>
-        # apply_chat_template 生成对话格式文本，再手动拼接 <s> 开头
-        # 训练时 data_loader 默认 add_special_tokens=True，每个序列以 <s> 开头
-        # 推理时也保持 <s> 开头，确保位置编码和注意力模式与训练一致
-        prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
+        reply = generate_reply(
+            model, tokenizer, build_prompt(tokenizer, messages), args,
+            eos_list, stopping_criteria, max_context,
         )
-        prompt = tokenizer.bos_token + prompt
-        max_context = model.config.max_seq_len - args.max_new_tokens
-        inputs = tokenizer(
-            prompt,
-            add_special_tokens=False,
-            return_tensors="pt",
-            max_length=max_context,
-            truncation=True,
-        )
-        inputs = {key: value.to(device) for key, value in inputs.items()}
-
-        # ---- 自回归生成 ----
-        with torch.no_grad():
-            output_ids = model.generate(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs.get("attention_mask"),
-                max_new_tokens=args.max_new_tokens,
-                do_sample=True,
-                temperature=args.temperature,
-                top_k=50,
-                top_p=args.top_p,
-                repetition_penalty=1.15,
-                no_repeat_ngram_size=3,
-                pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=eos_list,
-                stopping_criteria=stopping_criteria,
-            )
-
-        # ---- 解码新生成部分 ----
-        # 只解码新生成的 token（去掉 prompt 部分）
-        prompt_len = inputs["input_ids"].shape[1]
-        new_tokens = output_ids[0][prompt_len:]
-        # 将可能越界的 token ID 替换为 unk
-        new_tokens[new_tokens >= len(tokenizer)] = tokenizer.unk_token_id
-        # skip_special_tokens=True:
-        #   解码时跳过 <|user|> / <|assistant|> / <|end|> 等特殊 token，
-        #   避免这些对话控制 token 出现在最终回复文本中。
-        raw_reply = tokenizer.decode(new_tokens, skip_special_tokens=True)
-        reply = clean_response(raw_reply)
-        # 诊断：显示生成了多少 token 以及全部为特殊 token 的情况
-        if len(new_tokens) <= 3 and not reply.strip():
-            print(f"[诊断] 仅生成 {len(new_tokens)} 个 token，全部为特殊 token")
+        messages.append({"role": "assistant", "content": reply})
 
         print(f"TarsLM: {reply}")
         print()
 
-        # 不再保存助手回复到历史（每次对话全新）
+
+def parse_args():
+    p = argparse.ArgumentParser(description="TarsLM 交互式对话")
+    p.add_argument("--checkpoint_dir", type=str, default=str(PROJECT_ROOT / "checkpoints_chat"),
+                   help="微调后的 checkpoint 根目录（自动选最新）或具体 checkpoint-n 目录")
+    p.add_argument("--tokenizer", type=str, default=None,
+                   help="分词器目录；默认从 checkpoint 目录或其上级目录自动推断")
+    p.add_argument("--prompt", type=str, default=None,
+                   help="单次模式：给出一句输入，生成回复后退出（默认进入交互模式）")
+    p.add_argument("--max_new_tokens", type=int, default=128,
+                   help="每次回复最多生成的新 token 数量")
+    p.add_argument("--temperature", type=float, default=0.8,
+                   help="采样温度，<1 更确定，>1 更多样")
+    p.add_argument("--top_p", type=float, default=0.95,
+                   help="Nucleus 采样累积概率阈值")
+    return p.parse_args()
 
 
 if __name__ == "__main__":

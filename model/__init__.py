@@ -5,7 +5,7 @@ from transformers import AutoConfig, AutoModelForCausalLM
 from model.attention import TarsLMAttention
 from model.config import TarsLMConfig
 from model.decoder_layer import TarsLMDecoderLayer
-from model.ffn import TarsLMFeedForward, TarsLMMoE
+from model.ffn import TarsLMFeedForward
 from model.model import TarsLMModel
 from model.norm import TarsLMRMSNorm
 from model.rope import TarsLMRotaryEmbedding, _rotate_half
@@ -20,7 +20,6 @@ __all__ = [
     "TarsLMConfig",
     "TarsLMDecoderLayer",
     "TarsLMFeedForward",
-    "TarsLMMoE",
     "TarsLMModel",
     "TarsLMRMSNorm",
     "TarsLMRotaryEmbedding",

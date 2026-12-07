@@ -2,86 +2,57 @@
 
 **English** | [中文](README_zh.md)
 
-TarsLM is a small LLM pretraining project aimed at consumer GPUs. It implements a decoder-only Transformer from scratch and covers the complete workflow, from training a Hugging Face fast tokenizer and loading corpora to pretraining, chat fine-tuning, and interactive chat. It is also compatible with the Hugging Face ecosystem, so you can train with `Trainer`, generate with `generate()`, and load the tokenizer with `AutoTokenizer`.
+TarsLM is a small-scale LLM training project built for a **single consumer GPU**. It implements a decoder-only Transformer from scratch and covers the complete workflow — training a Hugging Face fast tokenizer, loading corpora, pretraining, chat fine-tuning, and interactive conversation — while staying compatible with the Hugging Face ecosystem, so you can train with `Trainer`, generate with `generate()`, and load the tokenizer with `AutoTokenizer`.
 
-The code is split into focused modules, documented in detail, and configured to run out of the box. It is suitable both for training a small model on a single 8 GB GPU and as a reference project for learning LLM internals.
+The positioning is deliberate: **train a genuinely usable Chinese small model on 8 GB ~ 24 GB of VRAM with a predictable compute budget.** Architecture, training recipe, and data pipeline are all aligned with the leading open-weight models (Llama 3 / Qwen3 / Gemma 3 / OLMo 3).
 
-## Features
+## Architecture
 
-- Complete training pipeline: tokenizer training -> JSON corpus loading -> HF Trainer pretraining -> chat fine-tuning -> checkpoint saving/resume -> sampled generation
-- Interactive chat: `tokenizer.apply_chat_template()` formatting and `StoppingCriteria`-based stopping
-- Llama-style architecture: RMSNorm + RoPE + SwiGLU + pre-norm residual connections + KV cache + tied weights
-- Switchable MHA/GQA: GQA is used automatically when `num_key_value_heads < num_attention_heads`, reducing KV cache memory
-- Optional MoE: switch between the standard SwiGLU FFN and MoE top-k sparse routing with one configuration
-- Memory optimizations: gradient checkpointing, fp16/bf16 mixed precision, gradient accumulation
-- Flash Attention compatibility: PyTorch SDPA automatically selects the FlashAttention backend on supported GPUs
-- Optional distributed training: `server.yaml` can enable DeepSpeed ZeRO-2; other configs run single-process unless launched with a multi-process tool such as `torchrun`
-- Hugging Face compatibility: models inherit `PreTrainedModel` + `GenerationMixin`, and tokenizers are loaded with `AutoTokenizer.from_pretrained()`
-- Three out-of-the-box configs: quick debugging, consumer single-GPU, and server cluster
-- Layered unit tests: coverage from basic modules to the complete model, with fixed random seeds for reproducibility
-
-## Model Architecture
+The architecture matches **the Llama 3 family**, scaled down proportionally:
 
 | Module | File | Description |
 | --- | --- | --- |
-| Config | `model/config.py` | `TarsLMConfig`, inheriting `PretrainedConfig` |
-| Position encoding | `model/rope.py` | RoPE rotary position encoding with precomputed cos/sin frequency tables |
-| Normalization | `model/norm.py` | RMSNorm |
-| Attention | `model/attention.py` | MHA / GQA / PyTorch SDPA / KV cache |
-| Feed-forward network | `model/ffn.py` | SwiGLU FFN and `TarsLMMoE` |
-| Decoder layer | `model/decoder_layer.py` | Pre-norm + residual, wrapped with gradient checkpointing |
-| Top-level model | `model/model.py` | `TarsLMModel`, CLM loss, and `generate()` |
+| Normalization | `model/norm.py` | Pre-Norm RMSNorm (eps 1e-6) |
+| Position encoding | `model/rope.py` | RoPE with base 500000, supports explicit `position_ids` |
+| Attention | `model/attention.py` | MHA / GQA + PyTorch SDPA (auto-selects the FlashAttention backend) + KV cache |
+| Feed-forward network | `model/ffn.py` | SwiGLU, intermediate ≈ 3.5× hidden |
+| Decoder layer | `model/decoder_layer.py` | Pre-Norm + residual, gradient checkpointing supported |
+| Top-level model | `model/model.py` | Embedding + N layers + RMSNorm + lm_head, tied embedding and z-loss supported |
 
-Key `TarsLMConfig` parameters:
+The same key trade-offs as Llama 3:
 
-| Parameter | Default | Description |
-| --- | --- | --- |
-| `vocab_size` | 8000 | Vocabulary size; must match the tokenizer |
-| `hidden_size` | 256 | Hidden dimension |
-| `num_layers` | 6 | Number of Transformer layers |
-| `num_attention_heads` | 8 | Number of query heads |
-| `num_key_value_heads` | 8 | Number of KV heads; GQA is enabled when this is smaller than the query head count |
-| `intermediate_size` | 1024 | FFN intermediate dimension |
-| `max_seq_len` | 1024 | Maximum sequence length |
-| `use_moe` | True | Whether to replace the standard FFN with MoE |
-| `num_experts` / `moe_top_k` | 2 / 1 | Total experts / experts activated per token |
-| `rope_theta` | 10000.0 | RoPE rotary base frequency |
+- **No bias** on any linear projection.
+- **No dropout** — every major lab disables it for pretraining, so the option is not kept in the code at all.
+- **Tied embeddings** — sharing input embedding and output layer saves meaningful parameters at small scale (Llama 3 8B uses a separate lm_head).
+- **Gated SwiGLU FFN**.
 
-See `model/config.py` for the complete parameter reference.
+### Key training features
+
+- **Sequence packing**: pretraining packs multiple documents into one fixed-length block and uses a **block-diagonal attention mask** so documents never attend to each other. This removes padding waste entirely — effective token utilization goes from ~20% to 100%.
+- **Token budget as a first-class citizen**: write `target_tokens` in the config and the framework derives `max_steps` for you. Changing the model or the corpus never requires recomputing step counts by hand.
+- **z-loss**: constrains the magnitude of the logits' logsumexp for training stability (the approach used by PaLM and OLMo 3).
+- **Data cleaning pipeline**: document-level deduplication (Bloom filter), length filtering, language identification (lightweight CJK-ratio heuristic), and NFC normalization — all applied *before* tokenization.
+- **byte-level BPE tokenizer**: built from 256 bytes with **no out-of-vocabulary characters at all**, so rare Chinese characters, emoji, and code symbols round-trip losslessly. Combined with NFC normalization and Unicode-property pre-tokenization, it behaves well on Chinese text.
 
 ## Quick Start
 
-### 1. Environment Setup
+### 1. Environment
 
-Python 3.10+ is required; Python 3.11 is recommended. Windows and Linux are both supported.
-
-> This project runs from source and does not provide a pip CLI entry point. Clone the repository, then run the `python ...` commands from the project root.
+Python 3.10+ is required (3.11 recommended). Both Windows and Linux are supported.
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Development and test dependencies:
-
-```bash
-pip install -r requirements-dev.txt
-```
-
-PyTorch should match your local CUDA version, for example CUDA 12.4:
+Install PyTorch to match your local CUDA version, for example CUDA 12.4:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cu124
 ```
 
-Running `config/server.yaml` also requires the optional DeepSpeed dependency:
-
-```bash
-pip install deepspeed
-```
-
 ### 2. Prepare the Data
 
-Pretraining corpora go in `data/train_data/multi/`, chat corpora in `data/train_data/chat/`, and tokenizer artifacts in `data/tokenizer/`. The loader supports `.txt`, `.json`, `.jsonl`, and `.parquet`; set `data_format` to load files recursively. Text is read from the `text` field, and parquet additionally supports a `content` column.
+Pretraining corpora go in `data/train_data/multi/`, chat corpora in `data/train_data/chat/`.
 
 **Pretraining data** (`data/train_data/multi/train_data.json`):
 
@@ -96,90 +67,76 @@ Pretraining corpora go in `data/train_data/multi/`, chat corpora in `data/train_
 
 ```json
 [
-  {"text": "<|user|>Hello, who are you?<|assistant|>Hello! I am TarsLM.<|end|>"},
-  {"text": "<|user|>Goodbye<|assistant|>Goodbye! Have a great day!<|end|>"}
+  {
+    "messages": [
+      {"role": "user", "content": "Hello, who are you?"},
+      {"role": "assistant", "content": "Hello! I am TarsLM."}
+    ]
+  },
+  {
+    "messages": [
+      {"role": "user", "content": "What is AI?"},
+      {"role": "assistant", "content": "AI is a key branch of computer science."}
+    ]
+  }
 ]
 ```
 
-> The chat format uses three special tokens, `<|user|>`, `<|assistant|>`, and `<|end|>`, to mark roles and turn boundaries. These tokens are reserved when `train_tokenizer.py` trains the tokenizer; `chat_finetune.py` validates and registers them for compatibility with older tokenizers, then sets `chat_template`. At inference time, prompts are formatted with `tokenizer.apply_chat_template()`.
+Chat records use the `messages` structure and never spell the control tokens by hand — `<|user|>`, `<|assistant|>`, and `<|end|>` are rendered by the template in `chat_finetune.py`. Multi-turn conversations just list the user and assistant messages in order. During fine-tuning only the assistant reply is counted for the loss; user turns and role markers are set to -100.
 
-### 3. Train the Tokenizer
+Chat mode reads `.json` / `.jsonl` only, one record per file with a `messages` field. Pretraining data still supports `.txt`, `.json`, `.jsonl`, and `.parquet`; text is read from the `text` field, and parquet additionally supports a `content` column.
 
-After a fresh clone, `bootstrap.py` can train the default tokenizer, pretrain, and fine-tune for chat in one command:
+Chat mode only deduplicates — the length and language filters are not applied there, because `min_chars` is sized for long documents and would drop short conversations entirely.
+
+The chat format uses three special tokens: `<|user|>`, `<|assistant|>`, and `<|end|>`. They are reserved during tokenizer training so they are never learned as ordinary subwords — their embeddings therefore start fresh and reproducibly for fine-tuning.
+
+### 3. Run the Whole Flow
+
+After a fresh clone, one command covers "tokenizer → pretraining → chat fine-tuning":
 
 ```bash
 python bootstrap.py
 ```
 
-By default it runs the following steps, using both pretraining and fine-tuning corpora for tokenizer training:
-
-1. Train the tokenizer required by `config/default.yaml`.
-2. Run the default pretraining config.
-3. Run the default chat fine-tuning config on the pretraining checkpoint.
-
-To run only some stages:
+Or run only part of it:
 
 ```bash
 python bootstrap.py --skip_pretrain --skip_finetune
 ```
 
-You can also train the tokenizer manually:
+Training the tokenizer on its own:
 
 ```bash
-python train_tokenizer.py --corpus_paths ./data/train_data/multi/ ./data/train_data/chat/ --data_format json --vocab_size 1000 --output ./data/tokenizer/
-```
-
-The equivalent Python API parameter is `corpus_paths`:
-
-```python
-from train_tokenizer import train_tokenizer
-
-train_tokenizer(
-    corpus_paths=[
-        "./data/train_data/multi/",
-        "./data/train_data/chat/",
-    ],
-    output_dir="./data/tokenizer/",
-    vocab_size=1000,
-    data_format="json",
-)
+python train_tokenizer.py --corpus_paths ./data/train_data/multi/ ./data/train_data/chat/ \
+    --data_format json --vocab_size 32000 --output ./data/tokenizer/
 ```
 
 `train_tokenizer.py` arguments:
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `--corpus` | `./data/train_data/multi/` | Corpus directory or single file path; directories are loaded recursively |
+| `--corpus` | `./data/train_data/` | Corpus directory or single file path; directories are loaded recursively |
 | `--corpus_paths` | None | Multiple corpus directories or single file paths; takes precedence over `--corpus` |
 | `--data_format` | Required | Corpus format: `txt` / `json` / `jsonl` / `parquet` |
 | `--output` | `./data/tokenizer/` | Tokenizer output directory |
-| `--vocab_size` | `8000` | Target vocabulary size |
-| `--model_type` | `unigram` | Tokenization algorithm: `bpe` / `unigram` |
-| `--text_column` | Auto-detected | Parquet text column name; auto-detects `text` / `content` |
+| `--vocab_size` | `32000` | Target vocabulary size |
+| `--text_column` | Auto-detected | Parquet text column name |
 
 ### 4. Pretraining
 
-Validate the environment with the smoke-test config first:
+Validate the environment with the smoke-test config first (runs on CPU, completes in about a minute):
 
 ```bash
 python main_pretrain.py --config config/default.yaml
 ```
 
-Consumer single-GPU config:
-
-> Before starting, update `pretrain.dataset.train_data_path` and `finetune.dataset.train_data_path` in `config/consumer.yaml` to your actual corpus directories; the `/data/...` paths in the repository are placeholders.
+Formal training uses the single-GPU config:
 
 ```bash
 python main_pretrain.py --config config/consumer.yaml
 ```
 
-The server-cluster config uses DeepSpeed ZeRO-2. Install the optional `deepspeed` dependency and update the pretraining and fine-tuning corpus paths in `config/server.yaml` first:
-
-```bash
-torchrun --nproc_per_node=8 main_pretrain.py --config config/server.yaml
-```
-
-> `config/server.yaml` targets 8 x A100/H100 and has roughly 6.7B total parameters. Ordinary local environments will run out of memory, so this config is not recommended on a local development machine. The DeepSpeed ZeRO-2 path has not been verified end-to-end yet.
+> The `/data/pretrain_corpus/` and `/data/tokenizer/` paths in `config/consumer.yaml` are placeholders — update them to your actual corpus directory before starting.
 
 ### 5. Resume Training
 
@@ -187,68 +144,24 @@ torchrun --nproc_per_node=8 main_pretrain.py --config config/server.yaml
 python main_pretrain.py --config config/consumer.yaml --resume latest
 ```
 
-### 6. Text Generation Test
-
-Load the latest checkpoint and generate text:
+### 6. Chat Fine-Tuning
 
 ```bash
-python eval.py
-```
-
-Direct use in Python:
-
-```python
-from transformers import AutoTokenizer
-
-from model.model import TarsLMModel
-
-tokenizer = AutoTokenizer.from_pretrained("./data/tokenizer/")
-model = TarsLMModel.from_pretrained("./checkpoints/checkpoint-100")
-
-inputs = tokenizer("artificial intelligence", return_tensors="pt")
-output_ids = model.generate(
-    **inputs,
-    max_new_tokens=64,
-    do_sample=True,
-    top_p=0.95,
-    pad_token_id=tokenizer.pad_token_id,
-    eos_token_id=tokenizer.eos_token_id,
-)
-print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
-```
-
-### 7. Chat Fine-Tuning
-
-Continue training on chat data from a pretraining checkpoint:
-
-```bash
-# Fine-tune the debug config
-python chat_finetune.py --config config/default.yaml
-
-# Fine-tune the consumer single-GPU config
-# Update /data/chat_corpus/ in consumer.yaml to your actual path first
 python chat_finetune.py --config config/consumer.yaml
-
-# Fine-tune the server cluster config
-# server.yaml uses /data/chat_corpus/ as a placeholder; update it first
-python chat_finetune.py --config config/server.yaml
 ```
 
-`chat_finetune.py` arguments:
+### 7. Conversation
 
-| Argument | Description |
-| --- | --- |
-| `--config` | Config file path; defaults to `config/default.yaml` |
-| `--max_steps` | Override the maximum number of training steps |
-| `--resume` | `latest`/`true` to resume from the latest fine-tuning checkpoint, or a specific path |
-| `--seed` | Random seed; defaults to `42` |
-
-### 8. Interactive Chat
-
-Load a fine-tuned model and start a terminal conversation:
+Interactive mode (carries multi-turn context automatically; `clear` resets history, `exit` / `quit` to leave):
 
 ```bash
 python chat.py
+```
+
+Single-shot mode (generates one reply and exits, convenient for scripting):
+
+```bash
+python chat.py --prompt "Tell me about yourself"
 ```
 
 `chat.py` arguments:
@@ -256,14 +169,13 @@ python chat.py
 | Argument | Default | Description |
 | --- | --- | --- |
 | `--checkpoint_dir` | `./checkpoints_chat` | Fine-tuning output directory; the latest `checkpoint-n` is selected automatically |
-| `--tokenizer` | Auto-inferred | Tokenizer directory; inferred from the checkpoint directory or parent directory by default |
+| `--tokenizer` | Auto-inferred | Tokenizer directory |
+| `--prompt` | None | If given, run in single-shot mode; otherwise start the interactive loop |
 | `--max_new_tokens` | `128` | Maximum generated tokens per reply |
 | `--temperature` | `0.8` | Sampling temperature |
 | `--top_p` | `0.95` | Nucleus sampling threshold |
 
-Every chat session starts fresh and does not carry history. Enter `exit` or `quit` to stop.
-
-### 9. View Training Curves
+### 8. View Training Curves
 
 ```bash
 tensorboard --logdir ./checkpoints
@@ -271,96 +183,102 @@ tensorboard --logdir ./checkpoints
 
 ## Command-Line Arguments
 
-`main_pretrain.py` supports overriding YAML config values from the command line:
+`main_pretrain.py` supports overriding YAML values from the command line:
 
 | Argument | Description |
 | --- | --- |
 | `--config` | Config file path; defaults to `config/default.yaml` |
 | `--max_steps` | Override the maximum number of training steps |
-| `--resume` | `latest`/`true` to resume from the latest checkpoint, or a specific path |
-| `--train_data_path` | Override the corpus directory; recursively loads files in the format specified by `dataset.data_format` |
+| `--resume` | `latest`/`true` to auto-find the latest checkpoint, or a specific path |
+| `--train_data_path` | Override the corpus directory; recursively loads files in the configured format |
 | `--seed` | Random seed; defaults to `42` |
 
 Validation files are auto-detected by the `eval_*` / `valid_*` filename prefixes. Evaluation is skipped when no validation files exist.
 
 ## Configuration Files
 
-The project provides three out-of-the-box configs, shared by pretraining and fine-tuning:
+The project keeps just two configs, each with a clear role:
 
-| File | Target Hardware | Model Size | Mixed Precision | Description |
+| File | Target hardware | Model size | Purpose |
+| --- | --- | --- | --- |
+| `config/default.yaml` | Any CPU/GPU | ~1M | Smoke test: verifies the whole pipeline (including packing) runs, in minutes |
+| `config/consumer.yaml` | 8 GB ~ 24 GB single GPU | ~150M | Formal training: the workhorse single-GPU config |
+
+Each YAML is organized into three top-level blocks: `model`, `pretrain`, and `finetune`. Pretraining and fine-tuning hyperparameters live under the `training`, `dataset`, and `paths` sub-blocks of `pretrain` and `finetune` respectively. The `finetune` block is read only during fine-tuning and only overrides fields of the same name from the pretraining config.
+
+### Model Size Cheat Sheet
+
+Model size and corpus size must be matched — an oversized model leaves token/param far too low (the industry rule of thumb is 20 tokens per parameter). Switching tiers only requires changing three numbers:
+
+| Params | `hidden_size` | `num_layers` | `intermediate_size` | Fits corpus |
 | --- | --- | --- | --- | --- |
-| `config/default.yaml` | Any CPU/GPU | Very small | Off | Quick smoke test with a small number of steps |
-| `config/consumer.yaml` | 8 GB single GPU | Small | fp16 | GQA + gradient checkpointing, suitable for personal daily training |
-| `config/server.yaml` | 8 x A100/H100 | Larger | bf16 | MoE with 8 experts + PyTorch SDPA + DeepSpeed ZeRO-2 for large-scale pretraining; not yet verified end-to-end |
+| ~57M | 512 | 12 | 1792 | 1B tokens |
+| ~150M | 768 | 16 | 2688 | 3B tokens |
+| ~305M | 1024 | 20 | 3584 | 5-10B tokens |
 
-> Model sizes are measured by instantiating the current code and may differ from estimates in some YAML comments.
+### VRAM Notes
 
-Each YAML file is organized into five top-level blocks: `model`, `moe`, `hardware`, `pretrain`, and `finetune`. Pretraining and fine-tuning hyperparameters live under the `training`, `dataset`, and `paths` sub-blocks of `pretrain` and `finetune` respectively. The `finetune` block is read only during fine-tuning and only overrides fields of the same name from the pretraining config.
-
-The server config additionally uses `config/deepspeed_zero2.json` to enable DeepSpeed ZeRO-2, but this distributed path is not yet verified end-to-end. When `hardware.deepspeed_config` is missing, `null`, or `false`, no DeepSpeed config is passed; distribution is then determined by the launcher. `python main_pretrain.py` runs single-process, while `torchrun --nproc_per_node=...` enables multi-process distributed training.
+The dominant memory cost is the `logits` tensor (`batch × seq × vocab`). On an 8 GB card, `max_seq_len: 2048` with `batch_size: 4` is a safe starting point; on 24 GB you can go to `seq_len: 4096` with `batch_size: 12`, or raise `max_seq_len` to 4096 while keeping the batch small.
 
 ## Project Structure
 
 ```text
 TarsLM/
-├── config/                     # Training configs shared by pretraining and fine-tuning
-│   ├── default.yaml            # Pretraining smoke-test config
-│   ├── consumer.yaml           # Consumer single-GPU pretraining
-│   ├── server.yaml             # Server cluster pretraining
-│   └── deepspeed_zero2.json    # Server ZeRO-2 distributed config
-├── common/                     # Shared utilities
+├── config/
+│   ├── default.yaml            # Smoke-test config
+│   └── consumer.yaml           # Single-GPU training config
+├── common/
 │   ├── __init__.py
 │   ├── checkpoint.py           # Checkpoint auto-discovery
 │   ├── data_io.py              # Shared file parsing helpers
-│   └── training_utils.py       # Config merging and DeepSpeed path resolution
-├── data/                       # Data and tokenizer
+│   └── training_utils.py       # Config merging, path resolution, token budget derivation
+├── data/
 │   ├── __init__.py
+│   ├── data_loader.py          # Corpus discovery, filtering, packing, collator
 │   ├── train_data/             # Training corpora
-│   │   ├── chat/               # Chat fine-tuning corpora
+│   │   ├── chat/               # Chat corpora
 │   │   │   ├── chat_data.json
 │   │   │   └── eval_chat_data.json
 │   │   └── multi/              # Pretraining corpora
 │   │       ├── eval_data.json
 │   │       └── train_data.json
-│   ├── tokenizer/              # Tokenizer artifacts, including tokenizer.json (gitignored)
-│   └── data_loader.py          # Training/validation data loading
-├── model/                      # Core model code
-│   ├── config.py
-│   ├── rope.py
-│   ├── norm.py
+│   └── tokenizer/              # Tokenizer artifacts (tokenizer.json is gitignored)
+├── model/
+│   ├── __init__.py
 │   ├── attention.py
-│   ├── ffn.py
+│   ├── config.py
 │   ├── decoder_layer.py
+│   ├── ffn.py
 │   ├── model.py
-│   └── __init__.py
+│   ├── norm.py
+│   └── rope.py
 ├── tests/                      # Layered unit tests
 │   ├── __init__.py
 │   ├── conftest.py
+│   ├── utils.py
 │   ├── test_data_loading.py
 │   ├── test_training_config.py
 │   ├── test_bootstrap.py
 │   ├── test_checkpoint.py
 │   ├── test_config_validation.py
 │   ├── test_tokenizer_integration.py
+│   ├── test_packing.py
 │   ├── test_l1_rope.py
 │   ├── test_l2_rmsnorm.py
 │   ├── test_l3_rotary.py
 │   ├── test_l4_attention.py
 │   ├── test_l5_ffn.py
 │   ├── test_l6_decoder.py
-│   ├── test_l7_model.py
-│   └── utils.py
+│   └── test_l7_model.py
 ├── checkpoints/                # Pretraining outputs (gitignored)
-├── checkpoints_chat/           # Chat fine-tuning outputs (gitignored)
+├── checkpoints_chat/           # Fine-tuning outputs (gitignored)
 ├── main_pretrain.py            # Pretraining entry point
-├── bootstrap.py                # One-command tokenizer, pretraining, and fine-tuning
+├── bootstrap.py                # One-command tokenizer + pretraining + fine-tuning
 ├── chat_finetune.py            # Chat fine-tuning entry point
-├── chat.py                     # Interactive chat
-├── eval.py                     # Text generation test entry point
+├── chat.py                     # Interactive / single-shot chat
 ├── train_tokenizer.py          # Tokenizer training script
-├── pyproject.toml              # Project metadata and lint config
+├── pyproject.toml
 ├── requirements.txt
-├── requirements-dev.txt
 └── .gitignore
 ```
 
@@ -370,11 +288,13 @@ TarsLM/
 pytest tests/ -v
 ```
 
-The tests cover basic modules such as RoPE and RMSNorm, end-to-end model behavior, overfitting, tied weights, KV cache, and Hugging Face interfaces. Tests automatically select CPU or CUDA and use global and per-case random seeds for reproducibility.
+The tests cover the basic modules (RoPE / RMSNorm), attention, FFN, Decoder, the full model, causality and document isolation of the packing mask, data filtering, config merging and token budget derivation, plus end-to-end behavior such as overfitting, weight sharing, KV cache, and the Hugging Face interfaces. Tests automatically select CPU or CUDA and fix both global and per-case random seeds for reproducibility.
 
 ## Acknowledgements
 
 - [Llama (Meta)](https://arxiv.org/abs/2302.13971): RMSNorm, RoPE, SwiGLU, GQA, and other architectural designs
+- [Qwen3 Technical Report](https://arxiv.org/abs/2505.09388): Chinese byte-level BPE handling, z-loss, and other recipe details
+- [OLMo 3](https://arxiv.org/abs/2512.13961): z-loss, data curation, and recipe transparency as references
 - [Hugging Face Tokenizers](https://github.com/huggingface/tokenizers): fast tokenizer training and serialization
 - [Hugging Face Transformers](https://github.com/huggingface/transformers): model interfaces and the Trainer training framework
 - [PyTorch](https://pytorch.org/): core computation framework

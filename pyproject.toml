@@ -41,7 +41,6 @@ py-modules = [
     "main_pretrain",
     "chat_finetune",
     "chat",
-    "eval",
     "train_tokenizer",
     "bootstrap",
 ]
@@ -55,3 +54,9 @@ ignore = ["EXE"]
 
 [tool.pylint.main]
 ignore = ["tests"]
+
+# pyright 默认用系统 Python 解释器，解析不到 .venv 里的 torch / transformers，
+# 于是每个 import 都报 "could not be resolved"。指到 .venv 后这类噪音全部消失。
+[tool.pyright]
+venvPath = "."
+venv = ".venv"

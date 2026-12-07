@@ -2,9 +2,8 @@
 
 import torch
 
-from model.config import TarsLMConfig
-from model.model import TarsLMRotaryEmbedding
-from tests.utils import RefRotaryEmbedding, assert_tensors_allclose
+from model.rope import TarsLMRotaryEmbedding
+from tests.utils import RefRotaryEmbedding, assert_tensors_allclose, make_config
 
 
 class TestShape:
@@ -48,15 +47,6 @@ class TestNumerical:
         q, _ = r(x, x)
         assert (q[0, 0, 0] - q[0, 0, 1]).abs().sum() > 1e-4
 
-    def test_identity_when_cos1_sin0(self):
-        """cos=1, sin=0 时退化为恒等变换"""
-        r = TarsLMRotaryEmbedding(dim=32, max_seq_len=128)
-        r.cos[:] = 1.0
-        r.sin[:] = 0.0
-        x = torch.randn(2, 4, 8, 32)
-        q, _ = r(x, x)
-        assert_tensors_allclose(q, x)
-
 
 class TestGradient:
     """梯度与参数属性"""
@@ -74,6 +64,49 @@ class TestGradient:
         """cos/sin 是 buffer, 不参与梯度更新"""
         r = TarsLMRotaryEmbedding(dim=32, max_seq_len=128)
         assert not r.cos.requires_grad and not r.sin.requires_grad
+
+
+class TestFromPretrained:
+    """频率表在 from_pretrained 之后必须还能用。
+
+    transformers 加载模型时会把每个非持久 buffer 换成未初始化内存，官方 RoPE
+    模块靠 original_inv_freq 约定被重建，本模块不满足那个约定。频率表停留在
+    垃圾数据上时，注意力分数会爆炸，表现为 loss 或梯度 NaN、梯度范数涨到
+    1e7 量级。
+    """
+
+    def test_forward_repairs_corrupted_table(self):
+        """缓存表被污染后，前向要重建它并给出有限输出。
+
+        直接往 buffer 里写垃圾值来复现未初始化内存的效果，不依赖
+        from_pretrained 恰好分配到什么内容，测试结果确定。
+        """
+        r = TarsLMRotaryEmbedding(dim=32, max_seq_len=64)
+        r.cos = torch.full_like(r.cos, 12345.0)
+        r.sin = torch.full_like(r.sin, -6789.0)
+
+        x = torch.randn(1, 2, 4, 32)
+        q, k = r(x, x)
+
+        assert torch.isfinite(q).all() and torch.isfinite(k).all()
+        assert float(r.cos.abs().max()) <= 1.0 + 1e-6, "频率表未被重建"
+        assert float(r.sin.abs().max()) <= 1.0 + 1e-6, "频率表未被重建"
+
+    def test_model_forward_after_from_pretrained(self, tmp_path):
+        """存盘再加载后，整个模型的前向必须给出有限 logits。"""
+        from model.model import TarsLMModel
+
+        cfg = make_config(vocab_size=64, hidden_size=32, num_layers=2, num_key_value_heads=2, intermediate_size=64, max_seq_len=32, rope_theta=10000.0)
+        TarsLMModel(cfg).save_pretrained(tmp_path)
+
+        loaded = TarsLMModel.from_pretrained(tmp_path)
+        ids = torch.randint(0, 64, (1, 8))
+        with torch.no_grad():
+            out = loaded(input_ids=ids)
+
+        assert torch.isfinite(out.logits).all(), "加载后的前向产生了非有限 logits"
+        rope = loaded.layers[0].self_attn.rotary_emb
+        assert abs(float(rope.cos[0, 0]) - 1.0) < 1e-6, "加载后的频率表不是正确的表"
 
 
 class TestRelativePosition:
@@ -125,9 +158,7 @@ class TestVNotRotated:
         import torch.nn.functional as F
 
         from model.attention import TarsLMAttention
-        cfg = TarsLMConfig(hidden_size=64, num_attention_heads=4,
-                           num_key_value_heads=4, max_seq_len=128, attention_dropout=0.0,
-                           hidden_dropout=0.0, rope_theta=10000.0)
+        cfg = make_config(max_seq_len=128, rope_theta=10000.0)
         attn = TarsLMAttention(cfg)
         x = torch.randn(1, 4, 64)
 

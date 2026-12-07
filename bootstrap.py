@@ -32,12 +32,6 @@ def parse_args() -> argparse.Namespace:
         help="默认配置路径，默认使用 config/default.yaml",
     )
     parser.add_argument(
-        "--model_type",
-        choices=("unigram", "bpe"),
-        default="unigram",
-        help="分词算法：unigram 或 bpe",
-    )
-    parser.add_argument(
         "--skip_tokenizer",
         action="store_true",
         help="跳过分词器训练阶段",
@@ -99,7 +93,6 @@ def _run_tokenizer(args: argparse.Namespace, cfg: dict) -> None:
         corpus_path=str(pretrain_corpus),
         output_dir=str(output),
         vocab_size=vocab_size,
-        model_type=args.model_type,
         corpus_paths=[str(path) for path in corpus_paths],
         data_format=data_format,
         no_progress=args.no_progress,

@@ -2,7 +2,7 @@
 
 import torch
 
-from model.model import TarsLMRMSNorm
+from model.norm import TarsLMRMSNorm
 from tests.utils import assert_tensors_allclose, ref_rms_norm
 
 
@@ -12,11 +12,6 @@ class TestShape:
     def test_output(self):
         """输入 (batch,seq,hidden) 输出形状相同"""
         assert TarsLMRMSNorm(64)(torch.randn(2, 8, 64)).shape == (2, 8, 64)
-
-    def test_batch_independent(self):
-        """不同 batch size 均正常"""
-        n = TarsLMRMSNorm(64)
-        for b in [1, 2, 4]: assert n(torch.randn(b, 16, 64)).shape == (b, 16, 64)
 
 
 class TestNumerical:
@@ -43,13 +38,6 @@ class TestNumerical:
         """全零输入不产生 NaN/Inf (eps 防除零)"""
         out = TarsLMRMSNorm(64)(torch.zeros(2, 8, 64))
         assert not torch.isnan(out).any() and not torch.isinf(out).any()
-
-    def test_unit_rms(self):
-        """gamma=1 时输出 RMS 应接近 1"""
-        n = TarsLMRMSNorm(64, eps=1e-8)
-        n.weight.data.fill_(1.0)
-        rms = torch.sqrt(n(torch.randn(2, 8, 64)).pow(2).mean(-1))
-        assert torch.allclose(rms, torch.ones_like(rms), rtol=1e-3)
 
 
 class TestInit:

@@ -1,11 +1,9 @@
 """训练配置辅助函数的单元测试。
 
-本文件只验证配置字典的合并、路径解析以及 DeepSpeed 开关逻辑，不会创建
-任何 TarsLMModel。服务器配置的模型参数量约为 6.7B，普通开发环境无法承受，
-因此这些测试刻意避开模型实例化和数据加载，只做轻量级配置检查。
+本文件只验证配置字典的合并、路径解析以及 token 预算换算逻辑，不会创建
+任何 TarsLMModel，因此可以在普通 CPU 环境下安全运行。
 """
 
-import json
 from pathlib import Path
 
 import pytest
@@ -15,7 +13,7 @@ from common.training_utils import (
     apply_finetune_overrides,
     merge_pretrain_sections,
     resolve_config_paths,
-    resolve_deepspeed_config_path,
+    resolve_training_steps,
     validate_training_config,
 )
 
@@ -29,26 +27,19 @@ def load_config(name: str) -> dict:
         return yaml.safe_load(fh)
 
 
-def test_default_and_consumer_keep_plain_ddp():
-    """未配置 DeepSpeed 的默认配置必须继续使用普通 DDP。"""
+def test_only_two_configs_exist():
+    """项目只保留冒烟测试与单卡正式训练两份配置。"""
+    names = sorted(path.name for path in CONFIG_DIR.glob("*.yaml"))
+    assert names == ["consumer.yaml", "default.yaml"]
+
+
+def test_configs_have_no_moe_or_hardware_section():
+    """MoE 与 hardware 段已移除，配置顶层只剩 model / pretrain / finetune。"""
     for name in ("default.yaml", "consumer.yaml"):
         cfg = load_config(name)
-        # 返回 None 表示入口脚本不会给 TrainingArguments 传入 DeepSpeed 配置。
-        assert resolve_deepspeed_config_path(cfg, PROJECT_ROOT) is None
-
-
-def test_server_enables_existing_zero2_config():
-    """server.yaml 必须指向真实存在的 ZeRO-2 配置文件。"""
-    cfg = load_config("server.yaml")
-    path = resolve_deepspeed_config_path(cfg, PROJECT_ROOT)
-
-    assert path is not None
-    assert Path(path).is_file()
-
-    # 加载并检查 JSON，确保不是只配置了路径但文件内容错误。
-    ds_cfg = json.loads(Path(path).read_text(encoding="utf-8"))
-    assert ds_cfg["zero_optimization"]["stage"] == 2
-    assert ds_cfg["bf16"]["enabled"] == "auto"
+        assert "moe" not in cfg
+        assert "hardware" not in cfg
+        assert set(cfg) == {"model", "pretrain", "finetune"}
 
 
 def test_merge_pretrain_sections():
@@ -90,7 +81,7 @@ def test_finetune_overrides_merge_and_preserve_defaults():
         "finetune": {
             "training": {"max_steps": 8000, "warmup_steps": 100},
             "dataset": {"train_data_path": "/data/chat/"},
-            "paths": {"checkpoint_dir": "./checkpoints_chat_server/"},
+            "paths": {"checkpoint_dir": "./checkpoints_chat/"},
         },
     }
 
@@ -103,36 +94,142 @@ def test_finetune_overrides_merge_and_preserve_defaults():
     assert merged["training"]["learning_rate"] == 3.0e-4
     assert merged["dataset"]["train_data_path"] == "/data/chat/"
     assert merged["dataset"]["data_format"] == "jsonl"
-    assert merged["paths"]["checkpoint_dir"] == "./checkpoints_chat_server/"
+    assert merged["paths"]["checkpoint_dir"] == "./checkpoints_chat/"
 
 
-def test_server_token_budget_matches_comment():
-    """server.yaml 注释中的 token 总量必须与实际计算值一致。"""
-    cfg = load_config("server.yaml")
+def test_finetune_warmup_ratio_overrides_inherited_steps():
+    """微调段显式给的 warmup_ratio 要压过继承来的 warmup_steps。
+
+    warmup_steps 与 warmup_ratio 是二选一。不把继承来的 warmup_steps 清掉的话，
+    配置里写下的 warmup_ratio 会被吃掉，实际跑的是继承来的固定步数。
+    """
+    cfg = {
+        "model": {"max_seq_len": 256},
+        "pretrain": {
+            "training": {
+                "max_steps": 100,
+                "warmup_steps": 5,
+                "batch_size": 4,
+                "gradient_accumulation_steps": 2,
+            },
+        },
+        "finetune": {
+            "training": {"max_steps": 50, "warmup_ratio": 0.05},
+        },
+    }
+
+    merged = apply_finetune_overrides(cfg)
+    assert "warmup_steps" not in merged["training"]
+    assert merged["training"]["warmup_ratio"] == 0.05
+
+    merged = resolve_training_steps(merged)
+    assert merged["training"]["warmup_steps"] == 2  # round(0.05 * 50)
+
+
+def test_finetune_target_tokens_overrides_inherited_steps():
+    """微调显式给 target_tokens 时，继承的 max_steps 不能抢先。"""
+    cfg = {
+        "model": {"max_seq_len": 256},
+        "pretrain": {
+            "training": {
+                "max_steps": 100,
+                "warmup_steps": 5,
+                "batch_size": 4,
+                "gradient_accumulation_steps": 2,
+            },
+        },
+        "finetune": {"training": {"target_tokens": 2048}},
+    }
+
+    merged = apply_finetune_overrides(cfg)
+    assert "max_steps" not in merged["training"]
+
+    merged = resolve_training_steps(merged)
+    assert merged["training"]["max_steps"] == 1  # 2048 / (256 * 4 * 2)
+
+
+def test_resolve_training_steps_from_target_tokens():
+    """target_tokens 应被换算成 max_steps = ceil(target / 每步 token 数)。"""
+    cfg = {
+        "model": {"max_seq_len": 2048},
+        "training": {
+            "batch_size": 4,
+            "gradient_accumulation_steps": 32,
+            "target_tokens": 3.0e9,
+            "max_steps": None,
+            "warmup_ratio": 0.02,
+            "warmup_steps": None,
+        },
+    }
+    resolved = resolve_training_steps(cfg)
+    training = resolved["training"]
+
+    # 4 * 32 * 2048 = 262144 token/step
+    assert training["max_steps"] == 11445
+    assert training["warmup_steps"] == 229
+
+
+def test_resolve_training_steps_explicit_max_steps_wins():
+    """显式给出的 max_steps 优先于 target_tokens。"""
+    cfg = {
+        "model": {"max_seq_len": 1024},
+        "training": {
+            "batch_size": 2,
+            "gradient_accumulation_steps": 2,
+            "target_tokens": 1.0e9,
+            "max_steps": 50,
+            "warmup_ratio": 0.1,
+            "warmup_steps": None,
+        },
+    }
+    resolved = resolve_training_steps(cfg)
+    assert resolved["training"]["max_steps"] == 50
+    assert resolved["training"]["warmup_steps"] == 5
+
+
+def test_resolve_training_steps_requires_a_step_source():
+    """既没有 max_steps 也没有 target_tokens 时必须报错。"""
+    cfg = {
+        "model": {"max_seq_len": 1024},
+        "training": {
+            "batch_size": 2,
+            "gradient_accumulation_steps": 2,
+            "max_steps": None,
+            "target_tokens": None,
+            "warmup_ratio": 0.1,
+        },
+    }
+    with pytest.raises(ValueError, match="max_steps 或 target_tokens"):
+        resolve_training_steps(cfg)
+
+
+def test_consumer_config_token_budget_matches_comment():
+    """consumer.yaml 注释中的 token 总量必须与实际计算值一致。"""
+    cfg = load_config("consumer.yaml")
     training = cfg["pretrain"]["training"]
+    model = cfg["model"]
 
-    # 1 GPU micro-batch × 32 梯度累积 × 8 卡 × 4096 序列 × 50000 步。
-    tokens = (
+    tokens_per_step = (
         training["batch_size"]
         * training["gradient_accumulation_steps"]
-        * 8
-        * cfg["model"]["max_seq_len"]
-        * training["max_steps"]
+        * model["max_seq_len"]
     )
+    assert tokens_per_step == 262144
 
-    assert tokens == 52_428_800_000
+    merged = resolve_training_steps(merge_pretrain_sections(cfg))
+    total = tokens_per_step * merged["training"]["max_steps"]
+    # target_tokens=3.0e9 → 向上取整后实际消耗的 token 略多于预算。
+    assert 3.0e9 <= total < 3.0e9 + tokens_per_step
 
 
-def test_server_finetune_warmup_is_explicit():
-    """服务器微调不应继承预训练过长的 warmup_steps。"""
-    cfg = load_config("server.yaml")
-
-    assert cfg["finetune"]["training"]["warmup_steps"] == 100
-
-    # 合并后的最终配置也必须保持微调自己的 warmup 值。
+def test_consumer_finetune_uses_its_own_steps():
+    """微调必须使用自己的步数与预热比例，不被预训练预算覆盖。"""
+    cfg = load_config("consumer.yaml")
     merged = apply_finetune_overrides(cfg)
-    assert merged["training"]["warmup_steps"] == 100
-    assert merged["training"]["max_steps"] == 8000
+    merged = resolve_training_steps(merged)
+
+    assert merged["training"]["max_steps"] == 2000
+    assert merged["training"]["warmup_steps"] == 60
     assert merged["training"]["gradient_accumulation_steps"] == 1
 
 
@@ -167,4 +264,4 @@ def test_resolve_config_paths_uses_project_root(tmp_path):
 
 def test_validate_training_config_rejects_missing_sections():
     with pytest.raises(ValueError, match="training"):
-        validate_training_config({"model": {}, "moe": {}, "hardware": {}})
+        validate_training_config({"model": {}})
